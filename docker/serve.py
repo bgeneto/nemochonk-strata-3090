@@ -172,6 +172,7 @@ def main():
         "cwd": str(TERMINAL),
         "model_name": os.environ.get("MODEL_ALIAS", "nemochonk-nano-95b-a7b"),
         "tokenizer": tokenizer,
+        "log": str(runtime / "engine.log"),
         "reasoning_effort": os.environ.get("REASONING_EFFORT", "low"),
         **extra_config,
     }

@@ -40,7 +40,10 @@ All patches preserve the original routed MXFP4 expert weights byte-for-byte whil
 2. **Vision `[IMG]` Placeholder Expansion** (`patches-ncx/0002-ncx-expand-img-placeholders.patch`):
    - Upstream Strata 0.2.35's `chat_template.jinja` emits **one** `[IMG]` token (id `10`) per picture, while `ncx_serve.inc` checked `n10 == gh * gw` and returned `ERR image_token_count 1 placeholders vs 16 image tokens`.
    - The patch expands each single `[IMG]` token using `ncx_vision_image_tokens(gh, gw, ...)` into the exact `mistral_common` grid layout (`[IMG]` × `gw`, `[IMG_BREAK]` per row, `[IMG_END]` at the end).
-3. **Gateway Memory Pinning & Auto Calibration** (`docker/serve.py`, `compose.yaml`, `.env.example`):
+3. **Auto `DMTP5` VRAM Reservation & `NCX_ELASTIC_KV=0` Fix** (`patches-ncx/0003-ncx-auto-dmtp-vram-plan.patch`):
+   - Scales `e.mtp_gib_plan` automatically with `--ctx` and `--tmax` (`1.55 + dmtp_kv_gib + dmtp_tmax_gib`) so `VRAM_RESERVE_MIB=256` works cleanly at `64K`, `128K`, `262K`, and beyond without guessing reserve sizes.
+   - Fixes `NCX_ELASTIC_KV` parsing so `NCX_ELASTIC_KV=0` disables elastic KV even when calling `strata-nemochonk-ncx` directly.
+4. **Gateway Memory Pinning, Engine Logs & Auto Calibration** (`docker/serve.py`, `compose.yaml`, `.env.example`):
    - Passes `"user_args": ["--ram-gib", NCX_RAM_GIB]` and `"nemochonk_vision_ram_gib": 3.5` (for `VISION_MODE=cpu`) so `nemochonk_kind.memory_args()` preserves the configured pinned-RAM limit instead of overriding it to `container_ram - 2 GiB` and triggering cgroup OOM SIGKILL.
    - `NCX_CPU_EXPERTS=auto` (default) omits `--cpu-experts` so `ncx` runs its built-in PCIe H2D vs CPU expert auto-calibration.
    - Notes: `ncx` enforces `json_schema` / `json_object` through Strata 0.2.35's gateway (`structured.py`) rather than `pack/nemochonk_grammar_mask.cpp`. `DMTP5` (`--spec 1`) accelerates greedy decode; non-greedy sampling uses the fast `~70 tok/s` `hybrid` `Compact.strata` path.

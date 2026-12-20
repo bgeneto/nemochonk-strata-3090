@@ -1,0 +1,24 @@
+--- a/engine/src/nemochonk/ncx/ncx_main.cu
++++ b/engine/src/nemochonk/ncx/ncx_main.cu
+@@ -1019,7 +1019,7 @@
+     Tmax = tmax;
+     double t0 = now_s();
+     std::string err;
+-    if (std::getenv("NCX_ELASTIC_KV")) {
++    if (const char* ek = std::getenv("NCX_ELASTIC_KV"); ek && ek[0] && std::atoi(ek) != 0) {
+         CK(cudaSetDevice(0));
+         kv_elastic = kv_arena.init(0, (size_t)ctx);
+         std::fprintf(stderr, "[ncx] elastic KV %s (granule %.1f MiB)\n", kv_elastic ? "ON" : "unavailable: CUDA VMM not supported here, using a fixed allocation",
+@@ -2824,7 +2824,11 @@
+         vision_gpu = vision_mode == "gpu" || (vision_mode == "auto" && budget >= 22.0);
+         if (!vision_pack.empty() && vision_gpu) e.vision_gib_plan = 1.9;
+     }
+-    if (!dmtp_path.empty()) e.mtp_gib_plan = 1.25;
++    if (!dmtp_path.empty()) {
++        const double dmtp_kv_gib = (double)ctx * (double)(ATT_HD + ATT_HD + IDX_HD) * 2.0 / 1073741824.0;
++        const double dmtp_tmax_gib = (double)tmax * 7.0 * (double)H * 2.0 / 1073741824.0;
++        e.mtp_gib_plan = 1.55 + dmtp_kv_gib + dmtp_tmax_gib;
++    }
+     if (!e.load(model, ctx, tmax)) return 1;
+     if (!dmtp_path.empty() && !e.load_dmtp(dmtp_path)) return 1;
+     if (cmd == "serve") {
