@@ -1,0 +1,436 @@
+# Plan: Porting High-Value `ornith3090` Optimizations & DMTP5 GEMV Acceleration to Strata `ncx`
+
+- **Status:** `draft`
+- **Created:** 2026-12-20
+- **Owner:** unassigned
+- **Target Repo:** `bgeneto/nemochonk-strata-3090` (branch `main`, base commit `f544cc3`)
+- **Engine Pinned Commit:** `Niko1221/Strata` `1503ce9f3b2b175c7b1feb74c1f2dd5cf58656e2` (`ENGINE_BACKEND=ncx`)
+- **Model Stack:** `NemoChonk-Nano-95B-A7B-Compact.strata` (35.53 GiB) + `DMTP5.strata` (1.07 GiB) + `Vision.strata` (1.74 GiB) + `patches-ncx/0001..0003`
+- **Source Audit:** [`bgeneto/ornith3090`](https://github.com/bgeneto/ornith3090) (`README.md`, `docs/optimizations.md`, `docs/long-context.md`)
+
+---
+
+## 1. Context, Goals, and Non-Goals
+
+### Hardware Profiles
+
+| Profile | OS / Memory | GPU | Default Serving Config |
+| --- | --- | --- | --- |
+| **Primary (Target)** | Native Debian Linux, **128 GB RAM** (`HOST_MEMORY_LIMIT=64g`, `NCX_RAM_GIB=32`, 100% experts pinned, 0 SSD reads) | 1× RTX 3090 SM86 (24 GB VRAM, PCIe Gen4 x16) | `TRUNK_QUANT=hybrid`, `VISION_MODE=cpu`, `CONTEXT_TOKENS=262144` (and `65536`), `NCX_ELASTIC_KV=0`, `VRAM_RESERVE_MIB=256`, `NCX_SPEC=1`, `PREFIX_CACHE=1` |
+| **Secondary (Dev / CI)** | WSL2 Debian, **32 GB RAM** (`HOST_MEMORY_LIMIT=28g`, `NCX_RAM_GIB=18`) | 1× RTX 3090 SM86 (24 GB VRAM) | `TRUNK_QUANT=hybrid`, `VISION_MODE=cpu`, `CONTEXT_TOKENS=32768` and `262144`, `NCX_ELASTIC_KV=0`, `VRAM_RESERVE_MIB=256`, `NCX_SPEC=1` |
+
+### Why `ornith3090` Hits 220–300+ tok/s vs NemoChonk's 186 tok/s (and Where Real Headroom Remains)
+
+`Ornith-1.5-9B` is an 8.5 GB dense hybrid model that fits 100% in RTX 3090 VRAM (pure 936 GB/s HBM/GDDR6X bandwidth, zero PCIe traffic). `NemoChonk-Nano-95B-A7B` (`Compact.strata`, 35.53 GiB) is a 95B MoE where ~37–49% of the 14,336 routed experts sit in VRAM (~91–95% hit rate) and misses cross PCIe Gen4 x16 (~25 GB/s). We cannot remove that physics difference — **however**, auditing `ornith3090` against `ncx` revealed **6 concrete, unimplemented gaps** that attack real bottlenecks in `ncx` today:
+
+1. **Wave 1 (`#1`) — Lossless non-greedy speculative rejection sampling (`temp > 0`):** `ncx_serve.inc` currently disables 100% of `DMTP5` + `LOOK` + `PRED` whenever `temperature > 0`. Mistral 5's model card defaults to `temp=1.0, min_p=0.005`, dropping real chat/agent traffic from ~186 tok/s to ~70 tok/s.
+2. **Wave 2 (`#2`) — Sort-free on-device CUDA sampler:** For every `temp > 0` token, `ncx_serve.inc` copies 1.05 MiB (262,144 floats) D2H synchronously and runs `std::partial_sort` on 1 CPU thread.
+3. **Wave 3 (`#3`) — Quantized `Q8_0` DSA KV cache:** `nc_kernels.cu` already implements `NcKvType::Q8_0` append and sparse attention kernels, but `ncx` hardcodes `NcKvType::BF16`. Switching saves 37.5% KV VRAM (+1.05 GiB at 262K → +~450–500 hot expert slots).
+4. **Wave 4 (`#4`) — 16-bit (`BF16`) GDP recurrent state (`ssm_hist` + optional live `ssm`):** Saves 96 MiB now (192 MiB at `HIST_SLOTS=16`) and cuts rollback/state memory traffic in half.
+5. **Wave 5 (`#5`) — Dynamic verify window expansion (`HIST_SLOTS 8 → 16`):** Uses `ornith3090`'s 2-consecutive-saturated-step trigger so copy/edit/quote bursts verify up to 15 draft tokens while ordinary prose stays at 8.
+6. **Wave 6 (`Bonus`) — Quantized `DMTP5` 32K draft head (`Q4_H64` vs `Q6_B32`):** Replaces the 192 MiB BF16 draft head with our existing SM86 low-bit kernels, saving 117–138 MiB VRAM and accelerating the drafter GEMV by 2.5–3×.
+
+### Explicitly Excluded (Already Implemented or Not Worth Porting)
+
+- **Already in `ncx` + our patches:** `lm_head` quantization (`Q6_B32` via `0001`), trunk quantization (`Q4_H64` via `0001`), RAM-hosted `embed_tokens` (0 GiB VRAM), 32K draft vocab (`draft32k_mxfp4_slab`), 32-split DSA verify attention (`split_slots`), hybrid GDP+KV prefix caching (`12` checkpoints in RAM), INT8 MMA prefill GEMMs (`ncx_pptest.inc`, `ncx_expert_grouped_i8.inc`), suffix/context lookup drafting (`suffix_drafter.cpp`).
+- **Rejected:**
+  - **DFlash2 block drafter:** Requires training a 5-layer drafter from scratch on NemoChonk 95B hidden states; `DMTP5.strata` already fills this role.
+  - **KVarN `k4v2` KV cache:** Proven in `ornith3090/docs/long-context.md` to slow single-user speculative decode by **2.13×** and drop acceptance by 7% at 112K. NemoChonk only has 8 (+1) DSA layers, so `Q8_0` handles 262K–512K cleanly without that tax.
+  - **SageAttention INT8 prefill (`PREFILL_ATTN=int8`):** Designed for dense O(T²) attention; NemoChonk's DSA attention is sparse (`top-2048`), leaving only the tiny 4-head indexer (`IDX_HD=128`) quadratic.
+  - **vLLM/PyTorch/AutoRound patches** (`inc-gptq-embed`, `marlin-int8-negative-scales`, `hybrid-kv-groups`): Not applicable to Strata's C++/CUDA runtime.
+
+---
+
+## 2. Strict Sequential Keep-or-Drop Protocol (Non-Negotiable)
+
+Implement, test, and benchmark **strictly one wave at a time, in exact order**:
+
+```text
+Wave 0 (Baseline) -> Wave 1 (#1) -> Wave 2 (#2) -> Wave 3 (#3) -> Wave 4 (#4) -> Wave 5 (#5) -> Wave 6 (Bonus)
+```
+
+Do **not** stack two untested waves in the same patch or commit.
+
+### Per-Wave Execution Loop
+
+1. Record the **current champion** (the latest kept wave; initially Wave 0).
+2. Create one standalone LF-encoded patch `patches-ncx/000X-<slug>.patch` (applied cleanly on top of all *kept* prior patches).
+3. Build `docker compose build server` (CUDA `sm_86`, zero compile errors).
+4. Run all unit tests, parity/quality checks, and `tests/openai_smoke.py` (`--case all` + `--case reasoning --reasoning-level high`).
+5. Run the Wave 0 benchmark harness with **≥ 3 interleaved A/B repeats** (Champion vs Candidate on the exact same machine, fixed seeds, identical env, warm cache after 1 discarded warm-up pass). Report **median**, **min**, and **max**.
+6. Apply the wave's numeric **KEEP / DROP Gate**:
+   - **KEEP:** All correctness, parity, quality, and 10/10 smoke checks pass **AND** primary metric meets the KEEP threshold **AND** no non-target metric regresses past its tolerance band.
+     - Update `plan.md` (**Experiment Log** + **Decisions**), commit the patch + docs + `plan.md` update, and this wave becomes the new **champion** for Wave `N+1`.
+   - **DROP:** Any check fails, primary metric misses the KEEP threshold, or an unacceptable regression appears.
+     - Record the exact measured numbers and root cause in `plan.md`'s **Experiment Log** (never delete failed data!).
+     - Remove/revert the patch so it is **not** applied to `Dockerfile` builds (leave `patches-ncx/` clean — either delete the dropped patch file or keep it clearly outside `patches-ncx/` in `docs/plans/2026-12-20-ncx-ornith3090-optimizations/dropped/` for traceability).
+     - Commit the recorded DROP result and proceed to Wave `N+1` on top of the **previous champion**.
+
+---
+
+## 3. Wave 0 — Reproducible Benchmark & Quality Harness (Prerequisite)
+
+Before changing any engine code, create a repeatable benchmark suite and freeze Baseline numbers.
+
+### Deliverables
+
+- `scripts/bench-ncx.sh` or `tests/ncx_bench_suite.py` (stdlib Python only, talks to OpenAI `/v1/chat/completions` + direct `strata-nemochonk-ncx --serve` for micro-metrics `DONE`/`PP`/stderr stats).
+- Fixed synthetic/public prompt fixtures under `tests/fixtures/ncx_bench/` (no personal data, no secrets).
+
+### Required Benchmark Scenarios
+
+| ID | Workload | Sampling Params | Context | Metrics Captured |
+| --- | --- | --- | --- | --- |
+| **B1** | Greedy chat & math reasoning (3 prompts, 256 out) | `temp=0` | `32768` & `262144` | Cold & warm `tok/s`, `pp tok/s`, VRAM slots, expert hit rate, `DONE` accept/draft |
+| **B2a** | Sampled chat — **Mistral 5 default** (3 prompts, 256 out) | `temp=1.0, top_p=1.0, min_p=0.005` | `32768` & `262144` | Warm `tok/s`, `avg tok/step`, host/GPU sample time (`ms/tok`) |
+| **B2b** | Sampled chat — **common agent/code** (3 prompts, 256 out) | `temp=0.6, top_p=0.95, top_k=20` | `32768` & `262144` | Warm `tok/s`, `avg tok/step`, host/GPU sample time (`ms/tok`) |
+| **B3** | Verbatim copy / code edit (~4K prompt, edit/reproduce 256–512 out) | `temp=0` and `temp=0.6` | `32768` & `262144` | `tok/s`, `LOOK`/`PRED` accept rate, `avg tok/step` |
+| **B4** | Long-context depth & needle-in-a-haystack | `temp=0` | `262144` (`NCX_ELASTIC_KV=0`, `VRAM_RESERVE_MIB=256`) | Boot VRAM & hot slots, needle pass at **32K / 128K / 240K**, decode `tok/s` at 128K & 240K |
+| **Q1** | Greedy parity (`spec=0` vs `spec=1`) | `temp=0` | `32768` | Exact token match across 3 fixed prompts |
+| **Q2** | Validation perplexity / logprob drift | teacher-forced | 4K–8K mixed (EN + PT + code) | `PPL`, delta `%` vs Wave 0 |
+| **S1** | Live OpenAI API smoke suite | mixed | default | `tests/openai_smoke.py --case all` + `--case reasoning --reasoning-level high` (**10/10 PASS**) |
+
+### Wave 0 Acceptance Criteria
+
+- Harness runs end-to-end reproducibly with fixed seeds (`seed=42, 43, 44`).
+- Baseline table recorded in Section 10 (**Experiment Log**) for the primary 128 GB Linux target (and secondary 32 GB WSL2 target if testing locally).
+- No engine behavior changes in Wave 0.
+
+---
+
+## 4. Wave 1 (Item `#1`) — Lossless Non-Greedy Speculative Rejection Sampling
+
+- **Patch:** `patches-ncx/0004-ncx-nongreedy-spec-sampling.patch`
+- **Problem:** In `ncx_serve.inc`, `if (temp <= 0.f && g_serve_spec)` disables `DMTP5`, `LOOK`, and `PRED` whenever `temperature > 0`. Because Mistral 5 defaults to `temp=1.0, min_p=0.005`, normal chat and agent calls lose speculative decoding completely (~70 tok/s instead of ~130–165+ tok/s).
+- **Expected Gain:** **+80% to +140%** warm decode on `B2a` / `B2b` (single RTX 3090 + 128 GB RAM). Zero change to the output probability distribution (exact Leviathan et al. rejection sampling).
+
+### Exact Code Changes
+
+1. **`engine/src/nemochonk/ncx/ncx_main.cu`**:
+   - Add CLI flag `--spec-sample 0|1` (default `1`) and global `static int g_spec_sample = 1;`.
+2. **`engine/src/nemochonk/ncx/ncx_serve.inc`**:
+   - Expose `temp`, `top_p`, `min_p`, `top_k`, and `&rng` to `Spec2` (e.g., via a `SampleCfg` struct passed into `spec2_cycle`).
+   - Change the greedy-only gate around line 325:
+     ```cpp
+     const bool use_spec_now = g_serve_spec && (temp <= 0.f || g_spec_sample);
+     ```
+   - Keep `temp <= 0.f` routed through the exact existing greedy branch (0-diff guarantee).
+3. **`engine/src/nemochonk/ncx/ncx_spec2.inc`**:
+   - Add a `SampleCfg` parameter to `spec2_cycle()` and `mtp_chain()`.
+   - When `temp > 0.f`:
+     - **`PRED` (`src=0`) and `LOOK` (`src=1`) — point-mass proposal $q(x) = \mathbb{1}[x = d_j]$:**
+       - Compute filtered target distribution $p_j(x)$ over `VOCAB` using the exact same (`temp`, `top_k`, `top_p`, `min_p`) pipeline as `ncx_sample`.
+       - Accept draft $d_j$ with probability $\alpha_j = p_j(d_j)$ (draw $u \sim U[0, 1)$; accept if $u < p_j(d_j)$).
+       - On first reject at slot $j$, sample bonus token from the exact residual:
+         $$p'(x) \propto p_j(x) \cdot \mathbb{1}[x \neq d_j]$$
+         (handle degenerate case where $p_j(d_j) = 1.0$, which always accepts).
+       - If all $K$ drafts are accepted, sample bonus token normally from $p_K(x)$.
+     - **`MTP` (`src=2`) — draft distribution $q_j(x)$:**
+       - In `mtp_chain()`, when `temp > 0.f`, sample `d0` from filtered `softmax(m.d_lg / temp)` over the 32K draft vocabulary (`m.ids32k`), recording the sparse probability map $q_0$ (top candidates or full 32K vector normalized after the same temperature scaling).
+       - For Pass 2 slots `s=1..4`, either record $q_s$ identically or treat Pass 2 drafts as point-mass proposals ($q_s(x) = \mathbb{1}[x = d_s]$) — **start with exact $q_0$ for `d0` and record $q_s$ for `s=1..4`** if it improves accept rate; never violate Leviathan's unbiasedness condition!
+       - Verify each step $j$ with:
+         - Accept if $u < \min\left(1, \frac{p_j(d_j)}{q_j(d_j)}\right)$.
+         - On reject, sample bonus from $\text{norm}(\max(0, p_j(x) - q_j(x)))$.
+       - Note on `Spec2` adaptive policy: maintain separate `Spec2::Bin` counters (or reset on mode switch) for sampled vs greedy acceptance so a high-temperature request does not poison greedy cost estimates (and vice versa).
+     - Keep `EOS` truncation, `budget` cap, `nc_rollback_copy(m.d_rb, m.n_rb, n_acc, m.rb_max, e.st)`, `e.pos = pos0 + n_acc + 1`, and `mtp_kv_only` catch-up **identical** to lines 430–480.
+   - Add temporary stderr timing breakdown (`t_verify_fwd`, `t_d2h_logits`, `t_sample_cpu`) behind `NCX_SPEC_DEBUG=1` so Wave 2's headroom is measured accurately.
+4. **`docker/serve.py`, `compose.yaml`, `.env.example`**:
+   - Wire `NCX_SPEC_SAMPLE` (default `1`) → `--spec-sample 1|0`.
+
+### Required Tests
+
+1. **Statistical lossless verification test** (`tests/spec_sample_test.cpp` or `ncx spectest` subcommand):
+   - Run 20,000 draws of the rejection sampler on synthetic `p` and `q` distributions covering:
+     - Point-mass `q` (`LOOK`/`PRED`) and mismatched dense/sparse `q` (`MTP` over subset vocab).
+     - Edge cases: `p(d) == 0`, `q(d) == 1`, `p(d) == 1`, `q` missing high-probability target tokens.
+     - Parameter matrix: `temp ∈ {0.3, 0.6, 1.0}`, `min_p ∈ {0.0, 0.005}`, `top_p ∈ {0.9, 1.0}`, `top_k ∈ {0, 20}`.
+   - **Pass condition:** Total variation distance $\text{TV}(\hat{p}, p) < 0.015$ and chi-squared goodness-of-fit $p > 0.01$ on every case.
+2. **Greedy regression (`Q1`):** 100% token-identical output at `temp=0` vs Wave 0.
+3. **Benchmarks:** Run `B1`, `B2a`, `B2b`, `B3`, and `S1` (10/10 `openai_smoke.py`).
+
+### KEEP / DROP Gate
+
+- **KEEP** if **all** hold:
+  - `B2a` (`temp=1.0, min_p=0.005`) **OR** `B2b` (`temp=0.6, top_p=0.95, top_k=20`) warm decode improves by **≥ +30%** over Wave 0 (and neither regresses by `> 2%`).
+  - `B1` (`temp=0`) does not regress by `> 2%` and stays 100% token-identical.
+  - Statistical lossless tests + `S1` 10/10 PASS.
+- **DROP** otherwise. Note: if CPU D2H logits copy overhead temporarily limits gain on `B2a`/`B2b`, record `t_d2h_logits` + `t_sample_cpu` in the log — even with CPU sampling, expected speedup is `+50%` to `+100%+`; Wave 2 removes the D2H bottleneck.
+
+---
+
+## 5. Wave 2 (Item `#2`) — Sort-Free On-Device CUDA Sampler
+
+- **Patch:** `patches-ncx/0005-ncx-gpu-sortfree-sampler.patch`
+- **Problem:** `ncx_sample` in `ncx_serve.inc` (lines 31–44, 318) performs a synchronous `cudaMemcpy` of `262,144 × 4 B = 1.05 MiB` per row from GPU to host and runs single-threaded `std::partial_sort` on 262K elements. With Wave 1 verifying up to 8 rows per cycle, that is up to 8.4 MiB D2H + 8 full sorts per step.
+- **Expected Gain:** **≥ 5×** lower per-row sampling latency (`~2 ms → < 0.15 ms`) and **+10% to +25%** end-to-end warm decode at `temp > 0`.
+
+### Exact Code Changes
+
+1. **`engine/src/nemochonk/ncx/ncx_kernels.hpp` & `ncx_kernels.cu`** (or a dedicated `ncx_sampler.cuh` included by `ncx_main.cu`):
+   - Implement `ncx::launch_sample_rows(...)` (1 CTA of 256–512 threads per row, `gridDim.x = n_rows`):
+     - **Pass 1 — Row max & finite guard:** Scan `VOCAB = 262,144` floats via `float4` vectorized loads + warp/shared block reduction to get `mx` (treat `NaN`/`-Inf` safely).
+     - **Pass 2 — Sort-free candidate compaction:**
+       - Compute `min_p` logit threshold: `thr = (min_p > 0.f) ? (mx + temp * logf(min_p)) : -FLT_MAX`.
+       - Fast path A (`min_p > 0.f` and `top_k == 0 || top_k > 64`): collect all `(id, logit)` with `logit >= thr` into a shared/global compact buffer (capacity `MAX_CAND = 512`; if `count > MAX_CAND`, raise an overflow flag and fall back cleanly to the host sampler for that rare flat row).
+       - Fast path B (`0 < top_k <= 64`, matching `ornith3090`'s `sampler-small-topk-fast-softmax.patch`): maintain a small per-warp / block top-`k` heap/register buffer without sorting all 262K elements (skip full `partial_sort`!).
+     - **Pass 3 — Softmax, `top_p`, and sampling (single thread or 1 warp over `<= 512` items):**
+       - Compute `expf((logit - mx) / temp)`, normalize, sort only the tiny surviving set (typically 5–60 tokens for `min_p=0.005`!), apply `top_p` nucleus cutoff, and sample with a deterministic Philox/SplitMix64 RNG keyed by `(seed, step_counter, row_idx)`.
+     - **Optional fused verify (when Wave 1 is KEPT):** Pass device pointers `d_draft_ids[K]` and `d_draft_q[K]` (or `d_draft_q_dense` for `d0`) directly into the kernel so Leviathan accept/reject + residual resample execute **on GPU** with **zero** `1.05 MiB` D2H copies — copy back only `(accepted_flags[K], bonus_id)` (`(K+1) * 4 bytes`).
+   - Also expose a `temp=0` fallback or keep `nc_argmax_f32` untouched for greedy rows.
+2. **`engine/src/nemochonk/ncx/ncx_serve.inc` (and `ncx_spec2.inc` if Wave 1 kept)**:
+   - Replace `cudaMemcpy(row, d_logits, VOCAB*4)` + `ncx_sample(...)` with the on-device sampler. Retain the existing CPU `ncx_sample` solely as the overflow fallback when `> 512` flat candidates survive with `min_p == 0 && top_k == 0`.
+3. **Add `ncx sampletest` self-test command** (no model required!) in `ncx_main.cu`.
+
+### Required Tests
+
+1. **Kernel correctness (`ncx sampletest`):**
+   - Compare GPU vs CPU `ncx_sample` across:
+     - `min_p=0.005, top_p=1.0, top_k=0` (Mistral 5 default)
+     - `top_k ∈ {1, 5, 20, 64}` (`min_p=0`, `top_p ∈ {0.9, 0.95, 1.0}`)
+     - Flat uniform logits (exercises `> 512` overflow fallback without crash or wrong output)
+     - Spiky logits (`±1e4`), ties, and `NaN` row guard
+   - **Pass condition:** Surviving candidate probabilities match CPU reference within `max |p_gpu - p_cpu| < 1e-5`; exact top-`k` set match; statistical distribution check over 10,000 draws (`TV < 0.015`).
+2. **Microbenchmark (`ncx sampletest --bench`):**
+   - Measure single-row (`M=1`) and verify-batch (`M=6`) wall latency (µs/row) vs baseline synchronous `cudaMemcpy + partial_sort`.
+3. **Benchmarks:** Run `B1`, `B2a`, `B2b`, `B3`, and `S1` (10/10 `openai_smoke.py`).
+
+### KEEP / DROP Gate
+
+- **KEEP** if:
+  - Per-row sampling latency drops by **≥ 5×** vs CPU path, **AND**
+  - End-to-end warm decode on `B2a` or `B2b` improves by **≥ +5%** over current champion (Wave 1 if kept, else Wave 0), **AND**
+  - `B1` (`temp=0`) does not regress by `> 1%`, `sampletest` passes, and `S1` passes 10/10.
+- **DROP** otherwise.
+
+---
+
+## 6. Wave 3 (Item `#3`) — Quantized `Q8_0` DSA KV Cache in `ncx`
+
+- **Patch:** `patches-ncx/0006-ncx-q8-kv-cache.patch`
+- **Problem:** `ncx` currently stores all 8 trunk DSA layers + 1 DMTP5 DSA layer KV caches in `BF16` (`11.25 KiB/tok` = `2.81 GiB` at `262K`, `5.63 GiB` at `512K`).
+- **Key Advantage Already in Tree:** `nc_kernels.cu` **already implements**:
+  - `nc_kv_cache_append(..., NcKvType::Q8_0)` (line 2639)
+  - `d_unpack_smem_kv8<NcKvType::Q8_0>` (line 3098)
+  - `k_mqa_attn_mqa16<NcKvType::Q8_0>` (line 3559)
+  - `k_mqa_attn_split<NcKvType::Q8_0>` (line 3586)
+- **Expected Savings:** `Q8_0` stores `ATT_HD=256` as `8` blocks × `34` bytes = **`272 B/tok`** for K and `272 B/tok` for V (vs `512 + 512` BF16). Keeping `ikc` (indexer keys, `128 × 2 B = 256 B/tok`) in BF16 gives **`800 B/tok/layer`** vs `1,280 B/tok/layer` (**−37.5% KV VRAM**):
+  - At `ctx=262144` (8+1 DSA layers): **`2.81 GiB → 1.76 GiB` (+1.05 GiB freed → ~+450–500 extra hot expert slots!)**
+  - At `ctx=524288`: **`5.63 GiB → 3.52 GiB` (+2.11 GiB freed → ~+900 extra hot expert slots!)**
+
+### Exact Code Changes
+
+1. **`engine/src/nemochonk/ncx/ncx_main.cu`**:
+   - Add CLI flag `--kv bf16|q8_0` (default `bf16` during A/B; flip default to `q8_0` only if KEEP gate passes).
+   - Store `NcKvType kv_type = NcKvType::BF16;` and helper `size_t kv_row_bytes() const` (`ATT_HD * 2` for BF16, `(ATT_HD / 32) * 34` for Q8_0).
+   - In `struct Dsa` (line 175): change `bf16 *kc = nullptr, *vc = nullptr;` to `void *kc = nullptr, *vc = nullptr;` (keep `bf16 *ikc` unchanged).
+   - Update KV allocation (lines 1157–1166):
+     - Elastic path: `kv_arena.add(kv_row_bytes())` for `d.kc` and `d.vc`.
+     - Fixed path: allocate `uint8_t` buffer of `(size_t)max_ctx * kv_row_bytes()` (accounting in `&bytes_state`).
+   - Update `Engine::plan()` and `e.mtp_gib_plan` (from `0003`):
+     - `dmtp_kv_gib = (double)ctx * (double)(kv_row_bytes() * 2 + IDX_HD * 2) / 1073741824.0;`
+   - Update `run_dsa()` to pass `kv_type` into both `nc_kv_cache_append(...)` and `nc_dsa_attention(...)`.
+2. **`engine/src/nemochonk/ncx/ncx_dmtp.inc` & `ncx_spec2.inc`**:
+   - Line 45–46 in `ncx_dmtp.inc`: allocate `d.kc` / `d.vc` using `kv_row_bytes() * max_ctx`.
+   - Line 263 in `ncx_spec2.inc` (`mtp_kv_only`): pass `e.kv_type` to `nc_kv_cache_append(...)` instead of hardcoded `NcKvType::BF16`.
+3. **`docker/serve.py`, `compose.yaml`, `.env.example`**:
+   - Wire `NCX_KV_TYPE` → `--kv bf16|q8_0`.
+
+### Risk Check Before Coding
+
+- Audit `d_unpack_smem_kv8<NcKvType::Q8_0>` (`nc_kernels.cu:3098`) for unaligned `uint16_t` reads on 34-byte block strides (`lane >> 2) * 34` is 2-byte aligned, which is safe on SM86 — confirm `smem_row` base alignment and verify no `uint4` cast assumes 16-byte alignment of `Q8_0` rows!).
+- Confirm `nc_kv_cache_append_q8_0` handles `pos_start` offsets for both `T=1`, `T=8`, and `T=2048` prefill chunks without race conditions.
+
+### Required Tests
+
+1. **Kernel unit test (`ncx kvtest` or `tests/`):** Compare `BF16` vs `Q8_0` across `T ∈ {1, 4, 8, 512}` and `pos ∈ {1024, 32768}`: cosine similarity `>= 0.9995`, zero CUDA illegal/misaligned address errors under `compute-sanitizer` (if available).
+2. **Long-context needle (`B4`):** `ctx=262144` (`NCX_ELASTIC_KV=0`, `VRAM_RESERVE_MIB=256`) — exact recall at **32K / 128K / 240K** depths!
+3. **Quality (`Q2`):** Perplexity drift vs current champion (`BF16` KV).
+4. **Benchmarks:** Run `B1` (`32K` and `262K`), `B2a`, `B2b`, `B4`, and `S1` (10/10 `openai_smoke.py`), plus log exact delta in `hot slots` and `expert hit rate`.
+
+### KEEP / DROP Gate
+
+- **KEEP** as default if **all** hold:
+  - At `ctx=262144`, hot expert pool gains **≥ +400 slots** (~+1.0 GiB freed).
+  - Decode `tok/s` at `262K` improves by **≥ +3%** (and short-context `32K` does not regress by `> 2%`).
+  - Needle at `32K / 128K / 240K` passes 100%, `Q2` PPL drift is **`<= +0.5%`** (target `< +0.2%`), and speculative acceptance drops by `<= 2%` relative.
+  - `S1` passes 10/10.
+- **DROP** (or keep opt-in `--kv q8_0` only if 262K/512K users want extra capacity at a small decode cost) otherwise.
+
+---
+
+## 7. Wave 4 (Item `#4`) — 16-bit (`BF16`) GDP Recurrent State
+
+- **Patch:** `patches-ncx/0007-ncx-bf16-gdp-state.patch`
+- **Problem:** Across 32 GDP layers, `g.ssm_hist` (rollback snapshots for speculative verify) takes `HIST_SLOTS × 24 × 64 × 128 × 4 B = 192 MiB` in `FP32` (becomes **384 MiB** if Wave 5 expands `HIST_SLOTS` to `16`). Live `g.ssm` takes `24 MiB` in `FP32`.
+- **Two Strictly Gated Sub-Steps:**
+  - **Sub-step 4A (`g.ssm_hist` in `BF16`, live `g.ssm` stays `FP32` — low risk, recommended):**
+    - Halves `g.ssm_hist` from `192 MiB → 96 MiB` (and cuts Wave 5's `HIST_SLOTS=16` cost from `+192 MiB → +96 MiB`).
+    - Halves VRAM write bandwidth of `ssm_hist` during every speculative verify forward pass.
+    - Inner recurrence math stays 100% `FP32`; rounding happens only if a rollback occurs!
+  - **Sub-step 4B (optional: live `g.ssm` in `BF16`, gated behind `--gdp-ssm-dtype fp32|bf16`):**
+    - Saves another `12 MiB` VRAM and halves live SSM read/write bandwidth (`24 MiB → 12 MiB` per step across 32 layers), keeping inner accumulation in `FP32`.
+    - Higher numerical risk at 240K depth — test strictly separately from 4A!
+
+### Exact Code Changes
+
+1. **Sub-step 4A:**
+   - `engine/src/nemochonk/ncx/ncx_main.cu`: change `float* ssm_hist` in `struct Gdp` to `bf16* ssm_hist` (or `void*`); adjust `e.mtp_gib_plan` (`0003`) by `-0.095 GiB` so reclaimed VRAM flows to hot expert slots.
+   - `engine/src/nemochonk/ncx/ncx_dmtp.inc:145` & `ncx_spec2.inc:30`: allocate `g.ssm_hist` as `bf16` (`2 B/elem`); update `NcRollbackDesc` (add `uint8_t bf16_to_f32` or handle `BF16->FP32` unpack in `nc_rollback_copy` while keeping raw byte copy for `q_conv/k_conv/v_conv`).
+   - `engine/src/nemochonk/nc_kernels.cu` (`nc_gdp_recurrence`, line 1783): write `__float2bfloat16(state)` to `ssm_hist` when recording verify slots.
+2. **Sub-step 4B (only tested after 4A gate completes):**
+   - Add `--gdp-ssm-dtype fp32|bf16` in `ncx_main.cu`.
+   - Convert load/store of `g.ssm` in `nc_gdp_recurrence` and `nc_gdp_t1_fused` (line 2518) while keeping accumulator registers in `float`.
+   - Update `ncx_serve.inc` checkpoint serialization (`NcxCkpt::blob`) to match element size (no cross-format confusion).
+
+### Required Tests
+
+1. **Unit test:** `nc_gdp_recurrence` + `nc_rollback_copy` across 1,000 steps + random rollback positions (`n_acc ∈ 0..7`) vs pure `FP32` reference (`max relL2 < 5e-3` for 4A).
+2. **Drift & depth test (`B4` + `Q2`):**
+   - `4A`: `Q2` PPL drift `<= +0.1%`, `Q1` greedy agreement `>= 99%`, needle `32K/128K/240K` 100% pass.
+   - `4B`: `Q2` PPL drift `<= +0.3%`, needle `32K/128K/240K` 100% pass.
+3. **Benchmarks:** Run `B1`, `B2a`, `B2b`, `B4`, and `S1` (10/10).
+
+### KEEP / DROP Gate
+
+- **4A KEEP** if `>= 90 MiB` VRAM is reclaimed into expert slots, verify/decode `tok/s` is `>= 0%` (no regression; target `+1–3%`), and quality/needle checks pass. Otherwise **DROP 4A**.
+- **4B KEEP** only if decode `tok/s` improves by **≥ +2%** on top of 4A **AND** `240K` needle + `Q2` PPL drift `<= +0.3%` pass. Otherwise **DROP 4B** (keep 4A if 4A passed).
+
+---
+
+## 8. Wave 5 (Item `#5`) — Dynamic Verify Window Expansion (`HIST_SLOTS 8 → 16`)
+
+- **Patch:** `patches-ncx/0008-ncx-dynamic-verify-window-16.patch`
+- **Problem:** `HIST_SLOTS = 8` (`ncx_main.cu:142`) caps `LOOK` and `PRED` verification at 7 draft tokens per step even during verbatim code edits, JSON repeats, or doc quotes where 15-token matches hit at `~95%+` (`ornith3090` measured **+47%** on verbatim copy, `260 → 381 tok/s`, with zero prose penalty once gated by the 2-consecutive-saturated-step trigger).
+- **Expected Gain:** **+25% to +50%** on `B3` (code editing / verbatim reproduction / structured quoting) with **0% regression** on general chat/prose (`B1`, `B2a`, `B2b`).
+
+### Exact Code Changes
+
+1. **`engine/src/nemochonk/ncx/ncx_main.cu`**:
+   - Raise `constexpr int HIST_SLOTS = 16;` (costs `+96 MiB` if Wave 4A kept, else `+192 MiB` — update `e.mtp_gib_plan` in `0003` accurately so `VRAM_RESERVE_MIB=256` keeps working automatically!).
+   - Resize `d_xh` (`[16, 12288]`), `d_amax_id` / `d_amax_val` (`16`), and `split_slots = std::max<size_t>(T, 512)` (16 rows × 32 splits).
+   - Keep CUDA graph capture strictly capped at `T <= 8` so `T = 9..16` executes eagerly without wasting VRAM on 8 extra graphs.
+   - Add CLI flag `--spec-max-t 8|16` (default `16` when gate passes, else `8`).
+2. **`engine/src/nemochonk/ncx/ncx_spec2.inc`**:
+   - Expand `cw[17]`, `cn[17]`, `seen[17]`, `last[17]`, `am[16]`, `r[16]`, and clamps in `cost(t)` / `measured(t)` from `8` → `16`.
+   - Implement the **`ornith3090` 2-consecutive-saturated-step trigger**:
+     - Track `int consec_sat = 0;` on `Spec2` (reset in `begin()`).
+     - Baseline cap is `max_t_base = 8`.
+     - After each `LOOK` or `PRED` cycle: if `n_acc >= 6`, increment `consec_sat`; else reset `consec_sat = 0`.
+     - Allow `eff_max_t = 16` (up to 15 drafts) **only when** `consec_sat >= 2` AND (`LOOK` match length `L >= 6` OR `PRED` `prun >= 6`) AND `cfg.max_t >= 16`.
+     - Allow overlapping suffix-match continuation in `cand_look` so repeating patterns (indents, fences, table rows) extend cleanly up to 15 tokens.
+   - Keep `MTP` (`src=2`) capped at `5` drafts (its trained adapter length).
+3. **`docker/serve.py`, `compose.yaml`, `.env.example`**:
+   - Wire `NCX_SPEC_MAX_T` (default `16` if KEPT, else `8`).
+
+### Required Tests
+
+1. **Unit test:** `Spec2` `consec_sat` state machine (verify single lucky prose step stays capped at 8; two consecutive saturated steps expand to 16; first non-saturated step collapses back to 8), overlapping match extension, and `nc_rollback_copy` correctness for every `n_acc ∈ 0..15`.
+2. **Workloads:**
+   - `B3` (code edit / verbatim quote / JSON transform, `temp=0` and `temp=0.6`).
+   - `B1`, `B2a`, `B2b` (general chat/reasoning — confirm zero regression!).
+   - `B4` (`262K`, `NCX_ELASTIC_KV=0`, `VRAM_RESERVE_MIB=256` — verify auto-plan still boots cleanly!).
+   - `S1` (10/10 `openai_smoke.py`).
+
+### KEEP / DROP Gate
+
+- **KEEP** if **all** hold:
+  - `B3` (copy/edit) improves by **≥ +15%** over current champion.
+  - `B1`, `B2a`, `B2b` (non-copy chat/prose) do **not** regress by `> 2%` (including expert-slot loss from the extra `96–192 MiB` `ssm_hist`).
+  - `B4` boots cleanly at `262K` with `VRAM_RESERVE_MIB=256` and `S1` passes 10/10.
+- **DROP** otherwise.
+
+---
+
+## 9. Wave 6 (Bonus) — Quantized `DMTP5` 32K Draft Head (`Q4_H64` vs `Q6_B32`)
+
+- **Patch:** `patches-ncx/0009-ncx-quant-dmtp-head.patch`
+- **Problem:** `ncx_dmtp.inc:112` decodes `draft32k_mxfp4_slab` into `bf16* m.head` (`32,768 × 3,072 × 2 B = 192.00 MiB`). Both Pass 1 (`M=1`) and Pass 2 (`M=4`) read the full 192 MiB BF16 matrix on every MTP draft cycle!
+- **Expected Gain:** Reuses our existing SM86 low-bit kernels already compiled into `ncx` by `0001-ncx-sm86-hybrid-trunk.patch` (`nc_dense_lowbit_sm86.cuh`):
+  - **`Q4_H64`:** `~54 MiB` (**−138 MiB VRAM**, ~+58 extra expert slots), **~2.5–3× faster GEMV**.
+  - **`Q6_B32`:** `~75 MiB` (**−117 MiB VRAM**, ~+49 extra expert slots), **~2.1–2.4× faster GEMV**, near-zero quantization error.
+
+### Exact Code Changes
+
+1. **`engine/src/nemochonk/ncx/ncx_main.cu`**:
+   - Add CLI flag `--dmtp-head-quant bf16|q6|q4` (for clean 3-arm A/B).
+   - Adjust `e.mtp_gib_plan` (`0003`) dynamically by `-0.13 GiB` (`q4`) or `-0.11 GiB` (`q6`) so freed VRAM immediately converts into hot expert slots!
+2. **`engine/src/nemochonk/ncx/ncx_dmtp.inc`**:
+   - Add `QLin head_q;` to `Engine::Mtp`.
+   - In `load_dmtp()` (lines 101–116): after decoding `draft32k_mxfp4_slab` temporarily to BF16 (or directly packing), quantize into `m.head_q` (`Q4_H64` or `Q6_B32`) and immediately `cudaFree` the temporary BF16 buffer (do **not** leave both resident!).
+   - Replace `nc_bf16_linear_f32(cb, m.out, m.head, m.d_lg, M, 32768, H, st)` at lines 242 (`M=1`) and 265 (`M=4`) with `qlin_f32(m.head_q, m.out, M, m.d_lg)`.
+3. **`engine/src/nemochonk/ncx/ncx_spec2.inc`**:
+   - Replace the same two calls in `mtp_chain()` (lines 275 and 296) with `e.qlin_f32(m.head_q, m.out, M, m.d_lg)`.
+   - Verify `qlin_f32` routes `M=1` and `M=4` to the fast SM86 `Q4_H64` / `Q6_B32` FP32-output GEMV kernels (already verified for `M=1..5` in `tests/lowbit.cu` — max abs error `0.0469` for `Q4 N=49152, K=3072`).
+4. **`docker/serve.py`, `compose.yaml`, `.env.example`**:
+   - Wire `NCX_DMTP_HEAD_QUANT` to the winning variant if KEPT.
+
+### Required Tests
+
+1. **Kernel microbenchmark (`tests/lowbit.cu` extended for `N=32768, K=3072`):**
+   - Measure `M=1` and `M=4` latency (µs/call) and max abs error for `BF16` vs `Q6_B32` vs `Q4_H64`.
+2. **Draft acceptance parity test:**
+   - Compare `d0` top-1 agreement and overall DMTP5 chain acceptance rate (`B1`, `B2a`, `B2b`) across `bf16`, `q6`, and `q4`.
+   - Note: Output quality of the *target* model is **mathematically unaffected** (the target 262K `Q6_B32` verifier is unchanged!). Only draft acceptance rate can move.
+3. **Benchmarks:** Run `B1`, `B2a`, `B2b`, `B4`, and `S1` (10/10).
+
+### KEEP / DROP Gate
+
+- **KEEP** the winning variant (`q4` preferred if DMTP5 acceptance drop is `<= 1.0%` relative; otherwise `q6` if acceptance drop is `<= 0.3%` relative) if **all** hold:
+  - Draft-head GEMV (`M=1` and `M=4`) is **≥ 2× faster** than BF16 cuBLAS.
+  - VRAM freed is **≥ 110 MiB** (translating into extra hot expert slots).
+  - End-to-end warm decode (`B1` or `B2a`/`B2b`) improves by **≥ +2%** over current champion.
+  - `S1` passes 10/10 and `B4` boots cleanly at `262K` with `VRAM_RESERVE_MIB=256`.
+- **DROP** otherwise.
+
+---
+
+## 10. Experiment Log & Decision Tracker
+
+Fill one row immediately after each wave completes. **Never overwrite or delete dropped wave results.**
+
+| Wave | Item | Patch | Primary Metric | Champion (Prev) | Candidate (Median [Min–Max]) | Delta | VRAM Slots (262K) | Quality / Parity | Decision | Commit |
+| --- | --- | --- | --- | ---: | ---: | ---: | ---: | --- | --- | --- |
+| **0** | Baseline (`0001..0003`) | — | B1 / B2a / B2b / B3 / B4 | — | *TBD* | — | *TBD* | Q1/Q2/S1 | BASELINE | `f544cc3` |
+| **1** | `#1` Non-greedy spec sampling | `0004` | B2a & B2b warm `tok/s` | *Wave 0* | *TBD* | *TBD* | *TBD* | Stat TV / Q1 / S1 | *TBD* | — |
+| **2** | `#2` Sort-free GPU sampler | `0005` | `µs/row` & B2a/B2b `tok/s` | *Prev champ* | *TBD* | *TBD* | *TBD* | `sampletest` / S1 | *TBD* | — |
+| **3** | `#3` `Q8_0` DSA KV cache | `0006` | 262K slots & `tok/s` | *Prev champ* | *TBD* | *TBD* | *TBD* | Needle 240K / Q2 / S1 | *TBD* | — |
+| **4A** | `#4A` `BF16` `ssm_hist` | `0007` | VRAM freed & verify `tok/s` | *Prev champ* | *TBD* | *TBD* | *TBD* | Q1 / Q2 / 240K / S1 | *TBD* | — |
+| **4B** | `#4B` `BF16` live `g.ssm` | `0007` | B1/B2/B4 `tok/s` | *After 4A* | *TBD* | *TBD* | *TBD* | Q2 / 240K / S1 | *TBD* | — |
+| **5** | `#5` Dynamic verify window 16 | `0008` | B3 copy/edit `tok/s` | *Prev champ* | *TBD* | *TBD* | *TBD* | B1/B2 non-reg / S1 | *TBD* | — |
+| **6** | `Bonus` `DMTP5` head `Q4`/`Q6` | `0009` | Draft GEMV `µs` & warm `tok/s` | *Prev champ* | *TBD* | *TBD* | *TBD* | Accept Δ / S1 | *TBD* | — |
+
+### Decisions Log
+
+- **2026-12-20:** Plan created from `bgeneto/ornith3090` audit against `Niko1221/Strata` `1503ce9f` (`Compact.strata` + `hybrid`). Waves ordered to capture largest real-world gain first (`#1` + `#2` unlock speculative decoding for default `temp=1.0` chat/agents), followed by 262K VRAM/slot wins (`#3`, `#4`), copy/edit burst expansion (`#5`), and drafter GEMV speedup (`Bonus`).
+
+---
+
+## 11. Definition of Done (DoD)
+
+### Per-Wave DoD (required before moving to the next wave)
+
+- [ ] Patch uses **LF (`\n`)** line endings and applies cleanly with `git apply --check` on top of all previously kept patches in `patches-ncx/`.
+- [ ] `docker compose build server` succeeds cleanly for `sm_86` with no new compiler errors or warnings on modified code.
+- [ ] All wave-specific unit tests, microbenchmarks, and parity/quality tests pass (and are documented with exact numbers).
+- [ ] `262K` auto-reserve boot verified (`CONTEXT_TOKENS=262144`, `NCX_ELASTIC_KV=0`, `VRAM_RESERVE_MIB=256`, `DMTP5` + `Vision cpu` enabled).
+- [ ] Live OpenAI API smoke suite passes **10/10**: `python tests/openai_smoke.py --url http://127.0.0.1:8096/v1 --case all` + `--case reasoning --reasoning-level high`.
+- [ ] 3-repeat interleaved A/B benchmark run against the previous champion and recorded in Section 10 (**Experiment Log**).
+- [ ] Explicit **KEEP** or **DROP** decision recorded. If **DROP**, the patch is removed/moved to `docs/plans/2026-12-20-ncx-ornith3090-optimizations/dropped/` and verified reverted.
+- [ ] No leftover test containers running and GPU VRAM released (`0 MiB` used).
+- [ ] Clean logical commit on branch (no temporary files, secrets, or personal paths).
+
+### Final Plan DoD (when Wave 6 finishes)
+
+- [ ] Waves 0 through 6 all executed sequentially with explicit KEEP/DROP decisions and complete measured tables in Section 10.
+- [ ] Final summary table added comparing **Wave 0 Baseline → Final Champion** across `B1`, `B2a`, `B2b`, `B3`, `B4`, and `Q2` (both **128 GB native Debian Linux** and **32 GB WSL2** if applicable).
+- [ ] `README.md`, `.env.example`, `compose.yaml`, and `docker/serve.py` reflect only the **kept** optimizations and defaults (dropped items documented briefly under "Measured and Not Adopted" so nobody re-walks them).
+- [ ] All kept patches in `patches-ncx/` build cleanly from scratch (`docker compose build --no-cache` or clean cache check) and pass **10/10** `tests/openai_smoke.py`.
+- [ ] Plan status updated to `done` and working tree clean.
+
+---
+
+## 12. Rollback & Safety Notes
+
+- Every wave is isolated in its own numbered patch in `patches-ncx/` and its own runtime flag (`--spec-sample`, `--kv`, `--gdp-ssm-dtype`, `--spec-max-t`, `--dmtp-head-quant`), so any optimization can be disabled in `.env` or reverted with a single `git revert` without disturbing prior waves.
+- Never alter `output.weight` verification precision (`Q6_B32` verifier in `0001`), never change `temp=0` greedy equivalence, and never tune benchmark parameters to a single prompt.
+- Note on `ncx` structured output: `json_schema`/`json_object` continues to run through Strata 0.2.35's `structured.py` gateway; every wave must re-verify both `json_schema` and `json_object` in `S1`.
