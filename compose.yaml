@@ -1,8 +1,8 @@
 name: nemochonk-strata-3090
 services:
   server:
-    mem_limit: ${HOST_MEMORY_LIMIT:-12g}
-    memswap_limit: ${HOST_MEMORY_LIMIT:-12g}
+    mem_limit: ${HOST_MEMORY_LIMIT:-28g}
+    memswap_limit: ${HOST_MEMORY_LIMIT:-28g}
     build:
       context: .
       args:

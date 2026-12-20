@@ -77,14 +77,43 @@ docker compose up -d
 python tests/openai_smoke.py --case all
 ```
 
-## ARROW results
+## ARROW results (RTX 3090 24 GB SM86, driver 621.47)
+
+### Unit & kernel tests
 
 | Check | Observed result |
 | --- | --- |
-| CUDA compile and link | CUDA 12.8.93 under Debian WSL2. `cuobjdump` listed two `sm_86` cubins in `strata-nemochonk`. |
-| Upstream CUDA suite | Passed on the RTX 3090. The two-GPU peer test was skipped. |
-| Packed Q4 and Q6 float-output dispatch | Both passed for K = 384, 1536, 3072, 4096, and 12288 with one to five rows. Maximum absolute errors across this deterministic fixture were 0.187439 for Q4 and 0.023376 for Q6. |
-| CUDA linear timing, N = K = 3072 | Q4/Q6 took 15.55/15.63 µs at one row, 15.01/14.48 µs at four rows, and 63.58/64.70 µs at five rows. Each result is the mean of 200 calls after 20 warmup calls. |
-| Official checkpoint and mapped experts | All four shards passed SHA-256 verification. A CPU-only test in Debian/Docker matched the mapped MXFP4 payloads and scales byte for byte against ordinary reads for one expert group per shard, including an MTP expert. The native engine reported 60,861 tensors in the four shards. |
-| OpenAI API with the full checkpoint | `/v1/models`, streamed text with `[DONE]`, and a native PNG `image_url` request passed on ARROW. |
-| Patches `0004`–`0006` + `BUILD_JOBS=8` Docker build | Passed in 61s (`nemochonk-strata-3090:sm86`). `strata-nemochonk`, `nc_unit_test`, `lowbit_test`, and `mmap_check` compiled and linked cleanly for `sm_86`. CPU-only `mmap_check` and `--info` passed against the staged 4-shard checkpoint. GPU execution is pending a Windows/driver restart because the RTX 3090 is currently in `CM_PROB_NEED_RESTART`. |
+| CUDA compile and link | CUDA 12.8.93 (`BUILD_JOBS=8`, `sm_86`). `cuobjdump` listed two `sm_86` cubins in `strata-nemochonk`. |
+| `mmap_check /model` | Passed: identical MXFP4 payloads and scales across all 4 official safetensors shards + MTP expert (`60,861` tensors). |
+| `nc_unit_test` | Passed (`ALL UNIT TESTS: PASS`; 2-GPU peer test skipped). |
+| `lowbit_test` (Q4 & Q6, `K=384..12288`) | Passed for `M=1..5`. Max abs errors: `0.187439` (Q4, K=12288), `0.023376` (Q6, K=12288), `0.046860` (Q4, N=49152, K=3072). |
+| `lowbit_test` timings | `Q4 N=3072 K=3072`: `15.10 / 14.29 / 63.60 µs` (`M=1/4/5`). `Q6 N=3072 K=3072`: `16.16 / 14.16 / 64.74 µs`. **`Q4 N=49152 K=3072` (48K draft head)**: `103.63 / 108.27 / 889.39 µs` (`M=1/4/5`). |
+| Greedy parity (`0` vs `49152`) | Exact match on `gcd(84,30)` (`[THINK]I need to respond just integer gcd 84,30 = 6. Respond only.[/THINK]6`, both `13/24` = `54.2%`, `2.62 tok/step`). Shortlist head occupies `81.0 MiB`. |
+
+### Controlled A/B benchmarks (`--bench --pp 256 --tg 128 --repeats 2`, `ctx=8192`, `HOST_MEMORY_LIMIT=28g`, WSL2 `memory=32GB`)
+
+| Configuration | Dense VRAM | Slots / MoE | Cold (R1) `pp` / `tg` | Warm (R2) `pp` / `tg` | MTP Accept |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `q6trunk`, `MTP=0` (`0.75 GiB` reserve) | OOM (`needs 650 MiB, 1382 free`) | — | — | — | — |
+| `hybrid`, `MTP=0` | `2.97 GiB` | `214/512` (41.8%) | `11.05` / `23.95` tok/s | **`404.99` / `61.37` tok/s** | — |
+| `hybrid`, `MTP=1`, `MTP_DRAFT_VOCAB=0` (full 262k) | `3.20 GiB` | `204/512` (39.8%) | `10.32` / `22.70` tok/s | **`350.61` / `88.85` tok/s** | **`86.3%` (`3.05 tok/step`)** |
+| `hybrid`, `MTP=1`, `MTP_DRAFT_VOCAB=49152` (48K Q4) | `3.28 GiB` | `203/512` (39.6%) | `10.25` / `22.52` tok/s | **`357.26` / `86.48` tok/s** | **`78.8%` (`2.50 tok/step`)** |
+
+Raising WSL2 from `memory=24GB` (`mem_limit: 12g`) to `memory=32GB` (`HOST_MEMORY_LIMIT=28g`) jumped warm-cache `hybrid + MTP` decode from **`11–12 tok/s`** to **`86.5–88.9 tok/s`**. Earlier `pp=64, tg=64` runs also confirmed `q4all` (`MTP=0`) shrinks dense VRAM further to **`2.79 GiB`** (**`216/512` slots/MoE**, 42.2%).
+
+On a single RTX 3090 (936 GB/s), `MTP_DRAFT_VOCAB=0` (full 262k draft head) slightly beats `49152` on greedy decode (`88.85` vs `86.48 tok/s`, +1 slot/MoE, +7.5% accept), while `49152` delivers slightly faster prefill (`357.26` vs `350.61 tok/s`) and lower per-draft compute (useful on bandwidth-constrained GPUs).
+
+### Live OpenAI API verification (`tests/openai_smoke.py`, `hybrid + MTP + 48K + Pixtral`)
+
+All **10/10** checks passed on ARROW in 55 s (`http://127.0.0.1:8096`):
+
+- `PASS streaming text`
+- `PASS schema-shaped JSON (json_schema)`
+- `PASS JSON object (json_object)`
+- `PASS tool call and tool result`
+- `PASS parallel tool calls and round trip`
+- `PASS reasoning effort (none vs low)`
+- `PASS reasoning effort (none vs high)` (47 tokens in 1 s, `59.1 tok/s`)
+- `PASS non-greedy sampling (MTP rejection sampling path)`
+- `PASS multi-turn prefix reuse` (0 s latency on both turns, `61.2` / `54.9 tok/s`)
+- `PASS native image input` (`92.8 tok/s` after Pixtral encode)
