@@ -3,3 +3,4 @@ models/
 results/
 .upstream-sm86/
 .arrow-tools/
+__pycache__/

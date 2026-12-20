@@ -1,0 +1,413 @@
+diff --git a/engine/src/nemochonk/nc_engine.hpp b/engine/src/nemochonk/nc_engine.hpp
+--- a/engine/src/nemochonk/nc_engine.hpp
++++ b/engine/src/nemochonk/nc_engine.hpp
+@@ -77,6 +77,7 @@
+     double vram_reserve_gib = 1.25;     // safety VRAM headroom per GPU
+     double vram_experts_cap_gib = -1.0; // <0 = use all remaining VRAM after dense+KV+scratch
+     int cpu_threads = 0;                // 0 = auto
++    std::string mmproj_path;
+     bool mmap_experts = false;          // read cold MXFP4 tensors from mapped safetensors
+     int promote_thresh = 3;             // dynamic LRU promote threshold during decode (0 = off/static)
+     bool shortcut_overlap = true;       // overlap CPU cold experts with GPU mixer + shared + hot experts
+@@ -161,6 +162,10 @@
+     // Given the last accepted token id and the trunk's final normalized hidden state (saved internally),
+     // drafts up to `depth` tokens, verifies them in one trunk batch, rolls back state for rejected tokens,
+     // and appends all accepted tokens (plus bonus token) to `out_tokens`.
++    bool encode_image_file(const std::string& path, std::vector<uint16_t>& pixels,
++                           int& tokens, std::string& err);
++    bool forward_image(const uint16_t* embeddings, int tokens, std::string& err);
++
+     bool step_mtp_greedy(int last_token, int depth, std::vector<int>& out_tokens, std::string& err);
+     bool set_mtp_floor(float floor);
+ 
+@@ -181,6 +186,9 @@
+     struct Tp;
+     std::unique_ptr<Tp> tp_;
+     struct Cvec;
++    bool forward_input(const int* ids, const uint16_t* embeddings, int count,
++                       bool need_full_logits, std::vector<float>* logits, int* greedy,
++                       std::string& err);
+     bool load_local(const NcEngineOpts&,int,std::string&,const Cvec* shared_cvec=nullptr);
+     struct Impl;
+     std::unique_ptr<Impl> impl_;
+diff --git a/engine/src/nemochonk/nc_engine.cu b/engine/src/nemochonk/nc_engine.cu
+--- a/engine/src/nemochonk/nc_engine.cu
++++ b/engine/src/nemochonk/nc_engine.cu
+@@ -21,6 +21,8 @@
+ #include "nc_gdp_wy_sm86.cuh"
+ #include <cuda_fp8.h>
+ #include "nc_gguf.hpp"
++#define NC_MMPROJ_STB_IMPL
++#include "nc_mmproj.hpp"
+ 
+ #include <algorithm>
+ #include <array>
+@@ -594,6 +596,7 @@
+ 
+ struct NcEngine::Impl {
+     SafetensorsDir st;
++    vision::NcMmprojEncoder mmproj;
+     GgufDir gguf;
+     bool is_gguf = false;
+     ExpertBytes eb;
+@@ -2324,6 +2327,7 @@
+     if (impl_->h_emb_stage) { cudaFreeHost(impl_->h_emb_stage); impl_->h_emb_stage = nullptr; }
+     if (impl_->h_streams_bridge) { cudaFreeHost(impl_->h_streams_bridge); impl_->h_streams_bridge = nullptr; }
+     impl_->cpu_pool.reset();
++    impl_->mmproj.unload();
+     impl_->st.close();
+     cur_pos_ = 0;
+ }
+@@ -3264,6 +3268,17 @@
+     }
+     if (!opts.quiet && (impl_->stable || q!="bf16")) std::fprintf(stderr,"[wave] quant=%s q8=%d fp8=%d stable=%d\n",
+         q.c_str(),impl_->q8_count,impl_->fp8_linear_count,int(impl_->stable));
++    if (!opts.mmproj_path.empty()) {
++        if (rank >= 0 || opts.graphs) {
++            err = "Pixtral requires split placement without full CUDA graphs";
++            return false;
++        }
++        if (!impl_->mmproj.load(opts.mmproj_path, opts.gpu_ids.front(), err)) return false;
++        if (impl_->mmproj.config().projection_dim != cfg_.dim) {
++            err = "Pixtral projector does not match model hidden dimension";
++            return false;
++        }
++    }
+     impl_->cpu_pool = std::make_unique<CpuMxfp4Pool>(opts.cpu_threads,impl_->stable,opts.cpu_q8);
+     reset_state();
+ 
+@@ -3320,11 +3335,29 @@
+     }
+ }
+ 
+-bool NcEngine::forward_tokens(const int* token_ids, int T,
+-                              bool need_full_logits,
+-                              std::vector<float>* out_last_logits,
+-                              int* out_greedy_id,
++bool NcEngine::forward_tokens(const int* token_ids, int T, bool need_full_logits,
++                              std::vector<float>* out_last_logits, int* out_greedy_id,
+                               std::string& err) {
++    return forward_input(token_ids, nullptr, T, need_full_logits, out_last_logits, out_greedy_id, err);
++}
++
++bool NcEngine::encode_image_file(const std::string& path, std::vector<uint16_t>& pixels,
++                                 int& tokens, std::string& err) {
++    if (!impl_->mmproj.is_loaded()) {
++        err = "Pixtral projector is not loaded";
++        return false;
++    }
++    return impl_->mmproj.encode_image_file(path, pixels, tokens, err);
++}
++
++bool NcEngine::forward_image(const uint16_t* embeddings, int tokens, std::string& err) {
++    std::vector<int> ids(static_cast<size_t>(tokens), 10); // Tekken [IMG]
++    return forward_input(ids.data(), embeddings, tokens, false, nullptr, nullptr, err);
++}
++
++bool NcEngine::forward_input(const int* token_ids, const uint16_t* embeddings, int T,
++                             bool need_full_logits, std::vector<float>* out_last_logits,
++                             int* out_greedy_id, std::string& err) {
+     if (T <= 0) return true;
+     if (cur_pos_ + T > opts_.max_ctx) {
+         err = "context overflow: pos=" + std::to_string(cur_pos_) + " + T=" + std::to_string(T) +
+@@ -3364,7 +3397,9 @@
+                    !(cur_pos_<cfg_.dsa_topk && cur_pos_+T>cfg_.dsa_topk);
+         int slot=(verify?3:0)+(cur_pos_+chunk>cfg_.dsa_topk?2:(cur_pos_+chunk>=128?1:0));
+         auto& executable=impl_->steps[slot];
+-        if(!pipe)for(int t=0;t<chunk;t++){
++        if (embeddings) {
++            std::memcpy(impl_->h_emb_stage, embeddings + size_t(done) * H, size_t(chunk) * H * 2);
++        } else if(!pipe)for(int t=0;t<chunk;t++){
+             int tid=token_ids[done+t];
+             if(tid<0||tid>=cfg_.vocab_size)tid=0;
+             if(g0.table) reinterpret_cast<int*>(impl_->h_emb_stage)[t]=tid;
+diff --git a/engine/src/nemochonk/nc_main.cpp b/engine/src/nemochonk/nc_main.cpp
+--- a/engine/src/nemochonk/nc_main.cpp
++++ b/engine/src/nemochonk/nc_main.cpp
+@@ -5,6 +5,10 @@
+ #include "nc_tekken.hpp"
+ 
+ #include <algorithm>
++#include <atomic>
++#include <condition_variable>
++#include <mutex>
++#include <thread>
+ #include <chrono>
+ #include <charconv>
+ #include <cmath>
+@@ -127,6 +131,7 @@
+         "  --stage-warm N         Experimental frequency warmup from staging, changes placement\n"
+         "  --cache-warm N         Live D2D swaps/layer/chunk (requires --stage-min; default 0)\n"
+         "  --cache-budget N       Live async swaps per decode step (0..28; default 0)\n"
++        "  --mmproj PATH        Native Pixtral GGUF vision projector\n"
+         "  --host-experts MODE  ram (default) or mmap (static safetensors split)\n"
+         "  --freeze-cache         Disable all promotions, including --stage-warm and --promote\n"
+         "  --cpu-q8               AVX2 Q8 activations for split CPU experts\n"
+@@ -236,100 +241,170 @@
+ }
+ 
+ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
++    using Clock = std::chrono::steady_clock;
+     const auto& cfg = eng.config();
+-    const auto& pl  = eng.placement();
+-    std::printf("INFO engine=strata-nemochonk-serve-0 arch=nemochonk backend=cuda gpus=%d blocks=%d vocab=%d chunk=%d vram_experts=%d/%d mtp=%d\n",
+-                pl.num_gpus, cfg.num_blocks(), cfg.vocab_size, opts.max_chunk,
+-                pl.total_vram_experts, pl.total_moe_experts, (int)pl.mtp_loaded);
+-    std::printf("READY %d 2\n", opts.max_ctx);
++    const auto& placement = eng.placement();
++    constexpr int img = 10, img_end = 13;
++    std::printf("INFO engine=strata-nemochonk-serve-0 arch=nemochonk backend=cuda gpus=%d blocks=%d vocab=%d chunk=%d vram_experts=%d/%d mtp=%d images=%d\n",
++                placement.num_gpus, cfg.num_blocks(), cfg.vocab_size, opts.max_chunk,
++                placement.total_vram_experts, placement.total_moe_experts, int(placement.mtp_loaded),
++                int(!opts.mmproj_path.empty()));
++    std::printf("READY %d stop\n", opts.max_ctx);
+     std::fflush(stdout);
+ 
+-    std::string line;
+-    while (std::getline(std::cin, line)) {
+-        if (line.empty()) continue;
+-        if (line == "QUIT" || line == "EXIT") break;
+-        if (line.rfind("GEN ", 0) == 0) {
+-            std::istringstream iss(line.substr(4));
+-            int max_new = 128;
+-            iss >> max_new;
+-            float temp = 0.0f, top_p = 1.0f, min_p = 0.005f;
+-            int top_k = 0;
+-            uint64_t seed = 42;
+-            std::string tok_csv;
+-            std::string tok;
+-            while (iss >> tok) {
+-                if (tok.rfind("temperature=", 0) == 0) temp = std::stof(tok.substr(12));
+-                else if (tok.rfind("top_p=", 0) == 0) top_p = std::stof(tok.substr(6));
+-                else if (tok.rfind("min_p=", 0) == 0) min_p = std::stof(tok.substr(6));
+-                else if (tok.rfind("top_k=", 0) == 0) top_k = std::stoi(tok.substr(6));
+-                else if (tok.rfind("seed=", 0) == 0) seed = std::stoull(tok.substr(5));
+-                else tok_csv = tok;
+-            }
+-            auto ids = parse_csv_ints(tok_csv);
+-            if (ids.empty()) { std::printf("ERR empty_prompt\n"); std::fflush(stdout); continue; }
+-
+-            eng.reset_state();
+-            std::mt19937_64 rng(seed);
+-            std::vector<float> logits;
+-            int next_id = 0;
+-            std::string err;
+-            auto t0 = std::chrono::steady_clock::now();
+-            if (!eng.forward_tokens(ids.data(), (int)ids.size(), temp > 0.0f,
+-                                    temp > 0.0f ? &logits : nullptr, &next_id, err)) {
+-                std::printf("ERR %s\n", err.c_str());
+-                std::fflush(stdout);
+-                continue;
+-            }
+-            if (temp > 0.0f) next_id = sample_logits(logits, temp, top_p, min_p, top_k, rng);
+-            auto t1 = std::chrono::steady_clock::now();
+-            double pp_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+-            std::printf("PP %zu %.2f\n", ids.size(), pp_ms);
++    std::mutex mutex;
++    std::condition_variable wake;
++    std::string pending;
++    bool closed = false;
++    std::atomic<bool> stopped{false};
++    std::thread reader([&] {
++        std::string line;
++        while (std::getline(std::cin, line)) {
++            if (line == "STOP") { stopped = true; continue; }
++            if (line == "QUIT" || line == "EXIT") break;
++            std::unique_lock lock(mutex);
++            wake.wait(lock, [&] { return pending.empty(); });
++            pending = std::move(line);
++            stopped = false;
++            wake.notify_all();
++        }
++        std::lock_guard lock(mutex);
++        closed = true;
++        wake.notify_all();
++    });
++
++    auto request = [&](const std::string& line, std::string& err) -> bool {
++        if (line.rfind("GEN ", 0) != 0) { err = "unsupported_command"; return false; }
++        std::istringstream args(line.substr(4));
++        int max_new = 0, top_k = 0;
++        float temp = 0, top_p = 1, min_p = .005f;
++        uint64_t seed = 42;
++        std::string ids_csv, field;
++        bool prefill_only = false;
++        std::vector<std::string> images;
++        if (!(args >> max_new) || max_new < 0) { err = "invalid_token_limit"; return false; }
++        while (args >> field) {
++            auto equal = field.find('=');
++            if (equal == std::string::npos) { ids_csv = field; continue; }
++            auto key = field.substr(0, equal), value = field.substr(equal + 1);
++            if (key == "temperature" || key == "temp") temp = std::stof(value);
++            else if (key == "top_p") top_p = std::stof(value);
++            else if (key == "min_p") min_p = std::stof(value);
++            else if (key == "top_k") top_k = std::stoi(value);
++            else if (key == "seed") seed = std::stoull(value);
++            else if (key == "prefill") prefill_only = value == "1";
++            else if (key == "image") {
++                std::string path;
++                for (size_t i = 0; i < value.size(); ++i) {
++                    if (value[i] == '%' && i + 2 < value.size() && value.substr(i + 1, 2) == "20") {
++                        path += ' ';
++                        i += 2;
++                    } else if (value[i] == '%' && i + 2 < value.size() && value.substr(i + 1, 2) == "25") {
++                        path += '%';
++                        i += 2;
++                    } else path += value[i];
++                }
++                images.push_back(std::move(path));
++            }
++        }
++        const auto ids = parse_csv_ints(ids_csv);
++        if (ids.empty()) { err = "empty_prompt"; return false; }
++        if (ids.size() >= size_t(opts.max_ctx)) { err = "prompt_exceeds_context"; return false; }
++        if (std::count(ids.begin(), ids.end(), img) != static_cast<ptrdiff_t>(images.size())) {
++            err = "image_count_mismatch";
++            return false;
++        }
++        const auto pp_start = Clock::now();
++        eng.reset_state();
++        eng.reset_stats();
++        size_t image_index = 0;
++        size_t prompt_tokens = ids.size();
++        int next_id = 0, generated = 0;
++        std::vector<float> logits;
++        const auto forward = [&](const int* input, int count, bool sample) {
++            return eng.forward_tokens(input, count, sample && temp > 0, sample && temp > 0 ? &logits : nullptr,
++                                      sample && temp <= 0 ? &next_id : nullptr, err);
++        };
++        for (size_t pos = 0; pos < ids.size() && !stopped;) {
++            if (ids[pos] == img) {
++                std::vector<uint16_t> embeddings;
++                int count = 0;
++                if (!eng.encode_image_file(images[image_index++], embeddings, count, err)) return false;
++                const bool existing_end = pos + 1 < ids.size() && ids[pos + 1] == img_end;
++                if (count <= 0) { err = "empty_image_embeddings"; return false; }
++                prompt_tokens += static_cast<size_t>(count) - int(existing_end);
++                if (prompt_tokens >= size_t(opts.max_ctx)) { err = "image_exceeds_context"; return false; }
++                if (!eng.forward_image(embeddings.data(), count, err)) return false;
++                ++pos;
++                if (!existing_end && !forward(&img_end, 1, pos == ids.size())) return false;
++            } else {
++                size_t end = pos + 1;
++                while (end < ids.size() && ids[end] != img && end - pos < size_t(opts.max_chunk)) ++end;
++                if (!forward(ids.data() + pos, static_cast<int>(end - pos), end == ids.size())) return false;
++                pos = end;
++            }
++        }
++        const auto decode_start = Clock::now();
++        const double pp_ms = std::chrono::duration<double, std::milli>(decode_start - pp_start).count();
++        std::printf("PP %d %zu %.2f %.2f\n", eng.cur_pos(), prompt_tokens, pp_ms,
++                    pp_ms > 0 ? eng.cur_pos() * 1000 / pp_ms : 0.0);
++        std::fflush(stdout);
++
++        std::mt19937_64 rng(seed);
++        const int budget = prefill_only || stopped ? 0 : std::min(max_new, opts.max_ctx - eng.cur_pos());
++        const char* reason = "length";
++        if (budget > 0 && temp > 0) next_id = sample_logits(logits, temp, top_p, min_p, top_k, rng);
++        while (generated < budget && !stopped) {
++            std::printf("T %d\n", next_id);
+             std::fflush(stdout);
+-
+-            int gen_cnt = 0;
+-            auto tg0 = std::chrono::steady_clock::now();
+-            while (gen_cnt < max_new) {
+-                std::printf("TOK %d\n", next_id);
+-                std::fflush(stdout);
+-                gen_cnt++;
+-                if (next_id == TekkenTokenizer::ID_EOS) break;
+-                if (gen_cnt >= max_new) break;
+-                if (opts.load_mtp && temp <= 0.0f) {
+-                    std::vector<int> step_toks;
+-                    if (!eng.step_mtp_greedy(next_id, opts.mtp_depth, step_toks, err)) {
+-                        std::printf("ERR %s\n", err.c_str());
+-                        std::fflush(stdout);
+-                        break;
+-                    }
+-                    bool stop = false;
+-                    for (size_t si = 0; si < step_toks.size(); ++si) {
+-                        int tid = step_toks[si];
+-                        if (si + 1 < step_toks.size()) {
+-                            std::printf("TOK %d\n", tid);
+-                            std::fflush(stdout);
+-                            gen_cnt++;
+-                            if (tid == TekkenTokenizer::ID_EOS || gen_cnt >= max_new) { stop = true; break; }
+-                        } else {
+-                            next_id = tid;
+-                        }
+-                    }
+-                    if (stop) break;
+-                } else {
+-                    if (!eng.forward_tokens(&next_id, 1, temp > 0.0f,
+-                                            temp > 0.0f ? &logits : nullptr, &next_id, err)) {
+-                        std::printf("ERR %s\n", err.c_str());
+-                        std::fflush(stdout);
+-                        break;
+-                    }
+-                    if (temp > 0.0f) next_id = sample_logits(logits, temp, top_p, min_p, top_k, rng);
++            ++generated;
++            if (next_id == TekkenTokenizer::ID_EOS) { reason = "stop"; break; }
++            if (generated >= budget) break;
++            if (opts.load_mtp && temp <= 0 && images.empty() && budget - generated > 1) {
++                std::vector<int> draft;
++                if (!eng.step_mtp_greedy(next_id, std::min(opts.mtp_depth, budget - generated - 1), draft, err)) return false;
++                if (draft.empty()) { err = "empty_mtp_step"; return false; }
++                for (size_t i = 0; i + 1 < draft.size() && !stopped; ++i) {
++                    std::printf("T %d\n", draft[i]);
++                    std::fflush(stdout);
++                    ++generated;
++                    if (draft[i] == TekkenTokenizer::ID_EOS) { reason = "stop"; break; }
+                 }
+-            }
+-            auto tg1 = std::chrono::steady_clock::now();
+-            double tg_ms = std::chrono::duration<double, std::milli>(tg1 - tg0).count();
+-            std::printf("DONE %d %.2f\n", gen_cnt, tg_ms);
+-            std::fflush(stdout);
+-        }
+-    }
++                if (std::strcmp(reason, "stop") == 0) break;
++                next_id = draft.back();
++            } else {
++                if (!forward(&next_id, 1, true)) return false;
++                if (temp > 0) next_id = sample_logits(logits, temp, top_p, min_p, top_k, rng);
++            }
++        }
++        const double tg_ms = std::chrono::duration<double, std::milli>(Clock::now() - decode_start).count();
++        const auto& stats = eng.stats();
++        std::printf("DONE %d %zu %.2f %.2f %s %llu %llu 0\n", generated, prompt_tokens, pp_ms, tg_ms,
++                    stopped ? "stopped" : reason, (unsigned long long)stats.mtp_accepted,
++                    (unsigned long long)stats.mtp_drafted);
++        std::fflush(stdout);
++        return true;
++    };
++
++    while (true) {
++        std::string line;
++        {
++            std::unique_lock lock(mutex);
++            wake.wait(lock, [&] { return closed || !pending.empty(); });
++            if (pending.empty()) break;
++            line.swap(pending);
++            wake.notify_all();
++        }
++        std::string err;
++        try {
++            if (request(line, err)) continue;
++        } catch (const std::exception&) {
++            err = "invalid_generation_request";
++        }
++        std::printf("ERR %s\n", err.c_str());
++        std::fflush(stdout);
++    }
++    reader.join();
+     return 0;
+ }
+ 
+@@ -364,6 +439,7 @@
+         else if (a == "--version") { std::printf("strata-nemochonk %s\n", NEMOCHONK_VERSION); return 0; }
+         else if (a == "--info") do_info = true;
+         else if (a == "--dense-quant") opts.dense_quant = nx();
++        else if (a == "--mmproj") opts.mmproj_path = nx();
+         else if (a == "--host-experts") {
+             const auto mode = nx();
+             if (mode != "ram" && mode != "mmap") {

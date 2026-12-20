@@ -1,12 +1,33 @@
 name: nemochonk-strata-3090
 services:
-  benchmark:
+  server:
     mem_limit: ${HOST_MEMORY_LIMIT:-8g}
     memswap_limit: ${HOST_MEMORY_LIMIT:-8g}
     build:
       context: .
       args:
         BUILD_JOBS: ${BUILD_JOBS:-1}
+    ports:
+      - "${BIND_ADDR:-127.0.0.1}:${PORT:-8096}:8096"
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import json,sys,urllib.request; sys.exit(not json.load(urllib.request.urlopen('http://127.0.0.1:8096/health', timeout=3))['loaded'])"]
+      start_period: 3m
+      interval: 15s
+      timeout: 5s
+      retries: 3
+    environment:
+      STRATA_API_KEY: ${API_KEY:-}
+      MODEL_ALIAS: ${MODEL_ALIAS:-nemochonk-nano-95b-a7b}
+      MMPROJ_FILE: ${MMPROJ_FILE-mmproj-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf}
+      DENSE_QUANT: ${DENSE_QUANT:-q6trunk}
+      CONTEXT_TOKENS: ${CONTEXT_TOKENS:-4096}
+      PREFILL_CHUNK: ${PREFILL_CHUNK:-32}
+      HOST_EXPERT_MODE: ${HOST_EXPERT_MODE:-mmap}
+      VRAM_RESERVE_GIB: ${VRAM_RESERVE_GIB:-1.25}
+      CPU_THREADS: ${CPU_THREADS:-12}
+      MTP: ${MTP:-0}
+      MTP_DEPTH: ${MTP_DEPTH:-3}
+      REASONING_EFFORT: ${REASONING_EFFORT:-low}
     deploy:
       resources:
         reservations:
@@ -21,33 +42,3 @@ services:
         read_only: true
         bind:
           create_host_path: false
-    command:
-      - --model
-      - /model
-      - --placement
-      - split
-      - --split-fast
-      - --freeze-cache
-      - --host-experts
-      - ${HOST_EXPERT_MODE:-mmap}
-      - --dense-quant
-      - ${DENSE_QUANT:-q6trunk}
-      - --ctx
-      - ${CONTEXT_TOKENS:-256}
-      - --chunk
-      - ${PREFILL_CHUNK:-32}
-      - --vram-reserve-gb
-      - ${VRAM_RESERVE_GIB:-1.25}
-      - --cpu-threads
-      - ${CPU_THREADS:-12}
-      - --mtp
-      - ${MTP:-0}
-      - --mtp-depth
-      - ${MTP_DEPTH:-3}
-      - --bench
-      - --pp
-      - ${BENCH_PROMPT_TOKENS:-32}
-      - --tg
-      - ${BENCH_GENERATED_TOKENS:-128}
-      - --repeats
-      - ${BENCH_REPEATS:-3}

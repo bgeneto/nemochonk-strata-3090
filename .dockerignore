@@ -1,5 +1,7 @@
 *
 !Dockerfile
+!docker/
+!docker/serve.py
 !patches/
 !patches/*.patch
 !tests/
