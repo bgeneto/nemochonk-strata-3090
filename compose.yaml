@@ -1,6 +1,8 @@
 name: nemochonk-strata-3090
 services:
   benchmark:
+    mem_limit: ${HOST_MEMORY_LIMIT:-8g}
+    memswap_limit: ${HOST_MEMORY_LIMIT:-8g}
     build:
       context: .
       args:
@@ -26,12 +28,14 @@ services:
       - split
       - --split-fast
       - --freeze-cache
+      - --host-experts
+      - ${HOST_EXPERT_MODE:-mmap}
       - --dense-quant
       - ${DENSE_QUANT:-q6trunk}
       - --ctx
-      - ${CONTEXT_TOKENS:-4096}
+      - ${CONTEXT_TOKENS:-256}
       - --chunk
-      - ${PREFILL_CHUNK:-128}
+      - ${PREFILL_CHUNK:-32}
       - --vram-reserve-gb
       - ${VRAM_RESERVE_GIB:-1.25}
       - --cpu-threads
@@ -42,7 +46,7 @@ services:
       - ${MTP_DEPTH:-3}
       - --bench
       - --pp
-      - ${BENCH_PROMPT_TOKENS:-512}
+      - ${BENCH_PROMPT_TOKENS:-32}
       - --tg
       - ${BENCH_GENERATED_TOKENS:-128}
       - --repeats

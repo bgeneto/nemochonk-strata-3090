@@ -4,3 +4,4 @@
 !patches/*.patch
 !tests/
 !tests/lowbit.cu
+!tests/mmap_check.cpp

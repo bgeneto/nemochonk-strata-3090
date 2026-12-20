@@ -9,6 +9,7 @@ bash scripts/stage-model.sh /mnt/g/nemochonk-strata-3090-model
 cp .env.example .env
 # Set MODEL_DIR in .env to the checkpoint directory above.
 docker compose build benchmark
+docker compose run --rm --entrypoint mmap_check benchmark /model
 docker compose run --rm --entrypoint nc_unit_test benchmark
 docker compose run --rm --entrypoint lowbit_test benchmark
 DENSE_QUANT=q6trunk docker compose run --rm benchmark
@@ -18,6 +19,8 @@ DENSE_QUANT=q4trunk docker compose run --rm benchmark
 The staging script pins the official Mistral checkpoint revision and checks SHA-256 on each tensor shard before publishing its final filename. An interrupted download can be resumed by rerunning the same command. [Official checkpoint](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview/tree/8b1fcd46eae2d962c3ccdab0d1dc929990ac2a07)
 
 Both trunk presets select the GDP projections and shared and dense FFNs. `q6trunk` uses block-32 Q6, while `q4trunk` uses block-64 Q4 with a Walsh–Hadamard transform. The engine uses packed SM86 decode kernels for small batches and expands into BF16 scratch for larger batches. Both presets use the existing Q8 policy for the remaining eligible linear weights and the LM head. The routed experts follow the original MXFP4 loader. `--freeze-cache` avoids keeping an additional host copy of permanently resident experts and gives a stable placement for repeated comparisons.
+
+Compose defaults to `HOST_EXPERT_MODE=mmap`, a 256-token context, a 32-token prefill chunk, and an 8 GiB container memory limit. The mmap path reads cold MXFP4 weights and scales directly from the official safetensors so Linux can reclaim file-cache pages under pressure. For a machine with enough private RAM, set `HOST_EXPERT_MODE=ram` and raise `HOST_MEMORY_LIMIT` to compare the original arena. Mapped mode requires static expert placement with staging disabled. It checks `VRAM_RESERVE_GIB` before explicit device allocations, including temporary buffers used when packing the trunk.
 
 ## Upstream findings
 
@@ -33,5 +36,6 @@ Both trunk presets select the GDP projections and shared and dense FFNs. `q6trun
 | Upstream CUDA suite | Passed on the RTX 3090. The two-GPU peer test was skipped. |
 | Packed Q4 and Q6 float-output dispatch | Both passed for K = 384, 1536, 3072, 4096, and 12288 with one to five rows. Maximum absolute errors across this deterministic fixture were 0.187439 for Q4 and 0.023376 for Q6. |
 | CUDA linear timing, N = K = 3072 | Q4/Q6 took 15.55/15.63 µs at one row, 15.01/14.48 µs at four rows, and 63.58/64.70 µs at five rows. Each result is the mean of 200 calls after 20 warmup calls. |
+| Official checkpoint and mapped experts | All four shards passed SHA-256 verification. A CPU-only test in Debian/Docker matched the mapped MXFP4 payloads and scales byte for byte against ordinary reads for one expert group per shard, including an MTP expert. The native engine reported 60,861 tensors in the four shards. |
 
 Full-checkpoint decode, model quality, and sustained generation throughput still need measurement. The OpenAI HTTP integration, native image requests, tool calling, SSE, and multi-sequence scheduling are pending.
