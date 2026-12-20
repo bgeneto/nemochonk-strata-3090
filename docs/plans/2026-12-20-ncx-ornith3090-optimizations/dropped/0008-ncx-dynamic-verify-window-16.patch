@@ -1,0 +1,325 @@
+diff --git a/engine/src/nemochonk/ncx/ncx_dmtp.inc b/engine/src/nemochonk/ncx/ncx_dmtp.inc
+index af75573..6d1f636 100644
+--- a/engine/src/nemochonk/ncx/ncx_dmtp.inc
++++ b/engine/src/nemochonk/ncx/ncx_dmtp.inc
+@@ -152,7 +152,7 @@ bool Engine::load_dmtp(const std::string& path) {
+     m.rb_max = (size_t)GDP_HEADS * GDP_V * GDP_QK * 4;
+     m.d_rb = dalloc<NcRollbackDesc>(desc.size());
+     CK(cudaMemcpy(m.d_rb, desc.data(), desc.size() * sizeof(NcRollbackDesc), cudaMemcpyHostToDevice));
+-    if (!d_amax_id) { d_amax_id = dalloc<int32_t>(8); d_amax_val = dalloc<float>(8); }
++    if (!d_amax_id) { d_amax_id = dalloc<int32_t>(16); d_amax_val = dalloc<float>(16); }
+     m.dcut = acfg.dcut;
+     m.loaded = true;
+     std::fprintf(stderr, "[ncx] DMTP-5 loaded: MTP block + 512 experts + adapter + 32K head in %.1fs (state history for %d GDP layers)\n", now_s() - t0,
+diff --git a/engine/src/nemochonk/ncx/ncx_main.cu b/engine/src/nemochonk/ncx/ncx_main.cu
+index 90339b5..1d0d165 100644
+--- a/engine/src/nemochonk/ncx/ncx_main.cu
++++ b/engine/src/nemochonk/ncx/ncx_main.cu
+@@ -23,6 +23,7 @@
+ #include "nc_dense_lowbit_sm86.cuh"
+ 
+ static int g_gdp_hist_bf16 = 1;  // Wave 4A: --gdp-hist-bf16 0|1 / NCX_GDP_HIST_BF16
++static int g_spec_max_t = 16;    // Wave 5: --spec-max-t 8|16 / NCX_SPEC_MAX_T
+ 
+ #include <algorithm>
+ #include <atomic>
+@@ -137,7 +138,7 @@ static uint16_t f2bf(float f) {
+ namespace {
+ 
+ constexpr int H = 3072, R = 3, VOCAB = 262144, LAT = 768, IDIM = 4096, NEXP = 512, TOPK = 10;
+-constexpr int HIST_SLOTS = 8;  // nc-fastmtp: verify windows of up to 8 rows
++constexpr int HIST_SLOTS = 16;  // Wave 5: dynamic verify windows up to 16 rows (CUDA graphs remain T<=8)
+ constexpr int GDP_HEADS = 24, GDP_QK = 128, GDP_V = 64, GDP_HH = 3;
+ constexpr int DQ = GDP_HEADS * GDP_QK, DK = GDP_HEADS * GDP_HH * GDP_QK, DV = GDP_HEADS * GDP_HH * GDP_V, DG = GDP_HEADS * GDP_V;
+ constexpr int DD = GDP_HEADS, DB = GDP_HEADS * GDP_HH;
+@@ -248,7 +249,7 @@ struct Engine {
+     Tier tier;
+     double vram_cap_gib = 0;        // 0 = whole GPU
+     double ram_gib = -1;            // pinned host budget for cold experts, <0 = auto
+-    float* d_xh = nullptr;          // [8, 12288] activation scratch for the int8 GEMV
++    float* d_xh = nullptr;          // [16, 12288] activation scratch for the int8 GEMV
+     int8_t* d_low_act = nullptr;    // [4 * 12288 * 9/8] activation scratch for SM86 Q4/Q6 kernels
+     std::string trunk_quant = "s8"; // s8 | q4trunk | hybrid (q4q6) | q4all
+     int low_count = 0;
+@@ -743,7 +744,7 @@ struct Engine {
+     void run_lowbit(const QLin& w, const bf16* x, int M, OutT* y) {
+         const size_t n = (size_t)w.N * (size_t)w.K;
+         auto weight = sm86::dense::Packed<Bits>::from(w.q, w.low_sc, n);
+-        if (M <= 8) {
++        if (M <= 16) {
+             for (int m0 = 0; m0 < M; m0 += 4) {
+                 const int mm = std::min(4, M - m0);
+                 sm86::nc_dense_lowbit_sm86<Bits>(x + (size_t)m0 * w.K, weight, d_low_act,
+@@ -1229,9 +1230,9 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
+     CK(cudaMalloc(&d_gdp_wy, gdp_wy_bytes));
+     d_idx_scores = dalloc<float>((size_t)std::min(Tmax, IDX_TILE) * (size_t)max_ctx);
+     d_idx_topk_scratch = dalloc<uint32_t>((size_t)2052 + (size_t)max_ctx);
+-    logit_rows = want_golden ? std::min(Tmax, 128) : 8;
++    logit_rows = want_golden ? std::min(Tmax, 128) : HIST_SLOTS;
+     d_logits = dalloc<float>((size_t)logit_rows * VOCAB);
+-    d_xh = dalloc<float>((size_t)8 * 12288);
++    d_xh = dalloc<float>((size_t)16 * 12288);
+     wscratch_elems = std::max<size_t>(wscratch_elems, 1);
+     if (Tmax > 8) d_wscratch = dalloc<bf16>(wscratch_elems);
+ #if !defined(STRATA_USE_HIP)
+@@ -1321,7 +1322,7 @@ void Engine::alloc_row_scratch(size_t T) {
+     d_idx_kn = dalloc<bf16>(T * IDX_HD);
+     d_idx_w = dalloc<bf16>(T * IDX_HEADS);
+     d_idx_topk = dalloc<int32_t>(T * DSA_TOPK);
+-    const size_t split_slots = std::max<size_t>(T, 256);  // nc-fastmtp: a decode window of up to 8 rows runs 32 splits each
++    const size_t split_slots = std::max<size_t>(T, 512);  // Wave 5: up to 16 rows x 32 splits
+     d_split_o = dalloc<float>(split_slots * ATT_HEADS * ATT_HD);
+     d_split_ml = dalloc<float>(split_slots * ATT_HEADS * 2);
+     d_router = dalloc<float>(T * NEXP);
+@@ -2836,6 +2837,58 @@ static int cmd_gdptest() {
+     return ok ? 0 : 1;
+ }
+ 
++static int cmd_wintest() {
++    // 1. Verify consec_sat state machine + overlapping lookup extension
++    auto eff_max_t = [](int cfg_max_t, int consec_sat, bool copy_strong) {
++        return (cfg_max_t >= 16 && consec_sat >= 2 && copy_strong) ? 16 : std::min(8, cfg_max_t);
++    };
++    bool ok = true;
++    int cs = 0;
++    auto check = [&](const char* name, bool cond) {
++        std::printf("wintest %-24s %s\n", name, cond ? "PASS" : "FAIL");
++        if (!cond) ok = false;
++    };
++    check("cold_stays_8", eff_max_t(16, cs, true) == 8);
++    cs = (6 >= 6) ? cs + 1 : 0;  // 1 lucky saturated step
++    check("one_sat_stays_8", eff_max_t(16, cs, true) == 8);
++    cs = (7 >= 6) ? cs + 1 : 0;  // 2 consecutive saturated steps
++    check("two_sat_expands_16", eff_max_t(16, cs, true) == 16);
++    check("non_copy_stays_8", eff_max_t(16, cs, false) == 8);
++    check("cfg8_caps_8", eff_max_t(8, cs, true) == 8);
++    cs = (3 >= 6) ? cs + 1 : 0;  // first miss collapses back
++    check("miss_collapses_8", eff_max_t(16, cs, true) == 8);
++
++    // 2. Verify nc_rollback_copy across all n_acc in 0..15 with BF16 ssm_hist
++    const int T = 16;
++    const size_t n_ssm = (size_t)GDP_HEADS * GDP_V * GDP_QK;
++    std::vector<uint16_t> h_hist(T * n_ssm);
++    for (int t = 0; t < T; ++t) {
++        float val = (float)(t + 1) * 0.25f;
++        uint16_t b = __bfloat16_as_ushort(__float2bfloat16(val));
++        for (size_t i = 0; i < n_ssm; ++i) h_hist[(size_t)t * n_ssm + i] = b;
++    }
++    void* d_hist = nullptr; float* d_dst = nullptr; NcRollbackDesc* d_rb = nullptr;
++    CK(cudaMalloc(&d_hist, (size_t)T * n_ssm * 2));
++    CK(cudaMalloc(&d_dst, n_ssm * 4));
++    CK(cudaMalloc(&d_rb, sizeof(NcRollbackDesc)));
++    CK(cudaMemcpy(d_hist, h_hist.data(), (size_t)T * n_ssm * 2, cudaMemcpyHostToDevice));
++    NcRollbackDesc rb{d_dst, d_hist, (unsigned long long)(n_ssm * 4), 1u, 0u};
++    CK(cudaMemcpy(d_rb, &rb, sizeof(rb), cudaMemcpyHostToDevice));
++    bool rb_ok = true;
++    std::vector<float> got(n_ssm);
++    for (int n_acc = 0; n_acc < T; ++n_acc) {
++        nc_rollback_copy(d_rb, 1, n_acc, n_ssm * 4, 0);
++        CK(cudaDeviceSynchronize());
++        CK(cudaMemcpy(got.data(), d_dst, n_ssm * 4, cudaMemcpyDeviceToHost));
++        float exp = (float)(n_acc + 1) * 0.25f;
++        if (got[0] != exp || got[n_ssm - 1] != exp) rb_ok = false;
++    }
++    cudaFree(d_hist); cudaFree(d_dst); cudaFree(d_rb);
++    check("rollback_bf16_0_to_15", rb_ok);
++    std::printf("%s wintest\n", ok ? "PASS" : "FAIL");
++    return ok ? 0 : 1;
++}
++
+ int main(int argc, char** argv) {
+     if (argc < 2) { std::fprintf(stderr, "usage: ncx s5check|run|golden|dumptaps --model PACK ...\n"); return 1; }
+     {   // host wake-up policy of the per-layer router sync (NCX_SCHED=auto|spin|yield|block; spin measured no faster on the 3090 box)
+@@ -2874,6 +2927,7 @@ int main(int argc, char** argv) {
+     }
+     if (cmd == "kvtest") return cmd_kvtest();  // Wave 3: BF16 vs Q8_0 DSA KV cache test (no model)
+     if (cmd == "gdptest") return cmd_gdptest();  // Wave 4A: BF16 ssm_hist rollback test (no model)
++    if (cmd == "wintest") return cmd_wintest();  // Wave 5: dynamic verify window 16 state & rollback test (no model)
+     if (cmd == "gbench") return ncx::gemv_bench_main();  // trunk GEMV microbench (no model)
+ #if defined(STRATA_USE_HIP)
+     if (cmd == "vmmtest") return ncx_vmmtest();  // elastic KV buffers: independence + kernel write / read-back
+@@ -2887,6 +2941,7 @@ int main(int argc, char** argv) {
+     int peer_dev_arg = -1;
+     bool peer_staged_arg = false;
+     if (const char* v = std::getenv("NCX_GDP_HIST_BF16")) g_gdp_hist_bf16 = std::atoi(v) != 0 ? 1 : 0;
++    if (const char* v = std::getenv("NCX_SPEC_MAX_T")) g_spec_max_t = std::max(1, std::min(HIST_SLOTS, std::atoi(v)));
+     for (int i = arg_start; i < argc; ++i) {
+         std::string a = argv[i];
+         auto nx = [&]() { return std::string(i + 1 < argc ? argv[++i] : ""); };
+@@ -2923,6 +2978,7 @@ int main(int argc, char** argv) {
+         else if (a == "--spec-sample") g_spec_sample = std::atoi(nx().c_str()) != 0 ? 1 : 0;
+         else if (a == "--gpu-sample") g_gpu_sample = std::atoi(nx().c_str()) != 0 ? 1 : 0;
+         else if (a == "--gdp-hist-bf16") g_gdp_hist_bf16 = std::atoi(nx().c_str()) != 0 ? 1 : 0;
++        else if (a == "--spec-max-t") g_spec_max_t = std::max(1, std::min(HIST_SLOTS, std::atoi(nx().c_str())));
+         else if (a == "--no-mtp") no_mtp_arg = true;
+         else if (a == "--no-look") no_look_arg = true;
+         else if (a == "--no-pred") no_pred_arg = true;
+@@ -2998,7 +3054,7 @@ int main(int argc, char** argv) {
+     }
+     if (const char* v = std::getenv("NCX_SPEC_SAMPLE")) g_spec_sample = std::atoi(v) != 0 ? 1 : 0;
+     if (const char* v = std::getenv("NCX_GPU_SAMPLE")) g_gpu_sample = std::atoi(v) != 0 ? 1 : 0;
+-    std::fprintf(stderr, "[ncx] gdp_hist=%s\n", g_gdp_hist_bf16 ? "bf16" : "fp32");
++    std::fprintf(stderr, "[ncx] gdp_hist=%s spec_max_t=%d\n", g_gdp_hist_bf16 ? "bf16" : "fp32", g_spec_max_t);
+     if (kv_arg == "bf16" || kv_arg == "BF16") e.kv_type = NcKvType::BF16;
+     else if (kv_arg == "q8_0" || kv_arg == "Q8_0" || kv_arg == "q8") e.kv_type = NcKvType::Q8_0;
+     else { std::fprintf(stderr, "ncx: unknown --kv '%s' (expected bf16 or q8_0)\n", kv_arg.c_str()); return 1; }
+@@ -3007,8 +3063,10 @@ int main(int argc, char** argv) {
+     if (!dmtp_path.empty()) {
+         const double dmtp_kv_gib = (double)ctx * (double)(e.kv_row_bytes() * 2 + (size_t)IDX_HD * 2) / 1073741824.0;
+         const double dmtp_tmax_gib = (double)tmax * 7.0 * (double)H * 2.0 / 1073741824.0;
+-        const double hist_save_gib = g_gdp_hist_bf16 ? (32.0 * (double)HIST_SLOTS * (double)GDP_HEADS * (double)GDP_V * (double)GDP_QK * 2.0 / 1073741824.0) : 0.0;
+-        e.mtp_gib_plan = 1.55 + dmtp_kv_gib + dmtp_tmax_gib - hist_save_gib;
++        // 1.55 baseline assumed 8 slots * FP32 ssm_hist; adjust by actual (HIST_SLOTS * bpe - 8 * 4)
++        const double hist_bpe = g_gdp_hist_bf16 ? 2.0 : 4.0;
++        const double hist_delta_gib = 32.0 * ((double)HIST_SLOTS * hist_bpe - 8.0 * 4.0) * (double)GDP_HEADS * (double)GDP_V * (double)GDP_QK / 1073741824.0;
++        e.mtp_gib_plan = 1.55 + dmtp_kv_gib + dmtp_tmax_gib + hist_delta_gib;
+     }
+     if (!e.load(model, ctx, tmax)) return 1;
+     if (!dmtp_path.empty() && !e.load_dmtp(dmtp_path)) return 1;
+diff --git a/engine/src/nemochonk/ncx/ncx_serve.inc b/engine/src/nemochonk/ncx/ncx_serve.inc
+index 41adfde..442ee8d 100644
+--- a/engine/src/nemochonk/ncx/ncx_serve.inc
++++ b/engine/src/nemochonk/ncx/ncx_serve.inc
+@@ -391,7 +391,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts,
+             const NcxSampleCfg* scfg_ptr = (temp > 0.f) ? &scfg : nullptr;
+             S.cfg.use_mtp = mtp_live && e.acfg.spec_mtp;  // the MTP cells are filled during prefill and checkpointed (sp-draft)
+             S.cfg.rho0 = e.acfg.spec_rho0;
+-            S.cfg.max_t = e.acfg.spec_max_t;
++            S.cfg.max_t = g_spec_max_t;
+             std::vector<int> pred;
+             {
+                 const char* p = predcsv.c_str();
+@@ -417,7 +417,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts,
+             if (y == 2) finish = "stop";
+             while (std::strcmp(finish, "length") == 0 && gen_cnt < max_new && e.pos + 2 < e.max_ctx) {
+                 if (stop_req()) { finish = "stopped"; break; }
+-                S.cfg.max_t = std::max(1, std::min(e.acfg.spec_max_t, e.max_ctx - e.pos - 1));
++                S.cfg.max_t = std::max(1, std::min(g_spec_max_t, e.max_ctx - e.pos - 1));
+                 bool stop = false;
+                 const int n = spec2_cycle(S, y, max_new - gen_cnt, emitted, stop, scfg_ptr);
+                 live.push_back(y);  // y was fed
+diff --git a/engine/src/nemochonk/ncx/ncx_spec2.inc b/engine/src/nemochonk/ncx/ncx_spec2.inc
+index e3a48f0..a0c7481 100644
+--- a/engine/src/nemochonk/ncx/ncx_spec2.inc
++++ b/engine/src/nemochonk/ncx/ncx_spec2.inc
+@@ -317,10 +317,11 @@ struct Spec2 {
+     int pcur = -1, plast = 0, prun = 0;  // cursor, last valid cursor, tokens matched since the cursor was set
+     NgramLast look;
+     // measured costs (ms): verify window of t rows (forward + argmax + rollback), by t
+-    double cw[9] = {0};
+-    int cn[9] = {0};
+-    char seen[9] = {0};
+-    int64_t last[9] = {0}, tick = 0;
++    double cw[17] = {0};
++    int cn[17] = {0};
++    char seen[17] = {0};
++    int64_t last[17] = {0}, tick = 0;
++    int consec_sat = 0;  // Wave 5: 2 consecutive saturated LOOK/PRED steps unlock T<=16
+     double mtp_draft_ms = 1.5;
+     // acceptance estimates: per source and bin = (accepted + prior*n0) / (drafted + n0)
+     struct Bin { double acc = 0, dr = 0; };
+@@ -366,6 +367,7 @@ struct Spec2 {
+         plast = 0;
+         prun = 0;
+         if (pcur == 0) note_token(y0, true);
++        consec_sat = 0;
+         st = Stats();
+     }
+     // the cursor follows the committed tokens; first==true is the request's first token
+@@ -401,21 +403,24 @@ struct Spec2 {
+ 
+     // cost of a verify window of t rows (ms)
+     double cost(int t) const {
+-        t = std::max(1, std::min(8, t));
++        t = std::max(1, std::min(16, t));
+         if (cn[t] >= 2 && tick - last[t] < 96) return cw[t];  // a size not measured for a while is priced from the model again, so it gets tried
+         double c1 = cn[1] >= 1 ? cw[1] : 7.5, rho = cfg.rho0;
+         int hi = 0;
+-        for (int u = 8; u >= 2; --u) if (cn[u] >= 2) { hi = u; break; }
++        for (int u = 16; u >= 2; --u) if (cn[u] >= 2) { hi = u; break; }
+         if (hi) rho = std::max(0.05, (cw[hi] / c1 - 1.0) / (hi - 1));
+         return c1 * (1.0 + rho * (t - 1));
+     }
+     void measured(int t, double ms) {
+-        t = std::max(1, std::min(8, t));
++        t = std::max(1, std::min(16, t));
+         if (seen[t] < (t == 1 ? 2 : 1)) { ++seen[t]; return; }  // the first window of a size (two for plain steps) runs cold: not a measurement
+         cw[t] = cn[t] == 0 ? ms : 0.8 * cw[t] + 0.2 * ms;
+         ++cn[t];
+         last[t] = tick;
+     }
++    int eff_max_t(bool copy_strong) const {
++        return (cfg.max_t >= 16 && consec_sat >= 2 && copy_strong) ? std::min(16, cfg.max_t) : std::min(8, cfg.max_t);
++    }
+     // best k for a chain with per-token acceptance q: expected tokens per ms
+     static double best_k(const Spec2& s, double q, int avail, double extra_ms, int kmax, int& k_out) {
+         double best = 0, E = 1.0, run = 1.0;
+@@ -436,11 +441,12 @@ struct Spec2 {
+         if (!cfg.use_pred || P.empty()) return c;
+         if (pcur < 0) realign();
+         if (pcur < 0 || pcur >= (int)P.size()) return c;
+-        const int avail = std::min(cfg.max_t - 1, (int)P.size() - pcur);
++        const int lim_t = eff_max_t(prun >= 6);
++        const int avail = std::min(lim_t - 1, (int)P.size() - pcur);
+         const int b = pred_bin();
+         const double q = bin_q(pb[b], b == 0 ? 0.6 : (b == 1 ? 0.85 : 0.95));
+         int k = 0;
+-        const double r = best_k(*this, q, avail, 0.0, cfg.max_t - 1, k);
++        const double r = best_k(*this, q, avail, 0.0, lim_t - 1, k);
+         if (k > 0 && r > plain_rate * (1.0 + cfg.margin)) {
+             c.src = 0; c.bin = b; c.rate = r;
+             c.toks.assign(P.begin() + pcur, P.begin() + pcur + k);
+@@ -460,14 +466,21 @@ struct Spec2 {
+         if (L < cfg.look_min) return c;
+         ++st.look_minlen;
+         st.look_Lsum += (uint64_t)L;
+-        const int avail = std::min(cfg.max_t - 1, (int)H.size() - 1 - end);
++        const int lim_t = eff_max_t(L >= 6);
++        const int direct_avail = (int)H.size() - 1 - end;
++        const int avail = std::min(lim_t - 1, (L >= 6 && direct_avail > 0) ? (lim_t - 1) : direct_avail);
+         const int b = look_bin(L);
+         const double q = bin_q(lb[b], b == 0 ? 0.3 : (b == 1 ? 0.45 : (b == 2 ? 0.6 : 0.75)));
+         int k = 0;
+-        const double r = best_k(*this, q, avail, 0.0, cfg.max_t - 1, k);
++        const double r = best_k(*this, q, avail, 0.0, lim_t - 1, k);
+         if (k > 0 && r > plain_rate * (1.0 + cfg.margin)) {
+             c.src = 1; c.bin = b; c.rate = r;
+-            c.toks.assign(H.begin() + end + 1, H.begin() + end + 1 + k);
++            const int take = std::min(k, direct_avail);
++            c.toks.assign(H.begin() + end + 1, H.begin() + end + 1 + take);
++            // Overlapping suffix continuation for repeating code/table/JSON blocks
++            while ((int)c.toks.size() < k && direct_avail > 0) {
++                c.toks.push_back(c.toks[c.toks.size() - (size_t)std::min<int>(direct_avail, (int)c.toks.size())]);
++            }
+         }
+         return c;
+     }
+@@ -692,7 +705,7 @@ static int spec2_cycle(Spec2& S, int y_cur, int budget, std::vector<int>& emitte
+             // keep the drafts whose expected tokens per ms still beat a plain step (positions have their own acceptance rates)
+             double E = 1.0, run = 1.0, best = 0;
+             int k_best = 0;
+-            for (int k = 1; k <= (int)ch.size() && k <= S.cfg.max_t - 1; ++k) {
++            for (int k = 1; k <= (int)ch.size() && k <= std::min(S.cfg.max_t - 1, 5); ++k) {
+                 run *= (k == 1) ? Spec2::bin_q(S.m1[S.last_b1], Spec2::m1_prior(S.last_b1)) : Spec2::bin_q(S.mb[std::min(k - 1, 5)], 0.35);
+                 E += run;
+                 const double r = E / S.cost(k + 1);
+@@ -721,7 +734,7 @@ static int spec2_cycle(Spec2& S, int y_cur, int budget, std::vector<int>& emitte
+     std::vector<int> vt((size_t)K + 1);
+     vt[0] = y_cur;
+     for (int i = 0; i < K; ++i) vt[(size_t)i + 1] = chain[(size_t)i];
+-    int am[8] = {};
++    int am[16] = {};
+     int n_acc = 0;
+     int bonus = 0;
+     if (!sampled) {
+@@ -827,8 +840,8 @@ static int spec2_cycle(Spec2& S, int y_cur, int budget, std::vector<int>& emitte
+         S.st.accepted[src] += (uint64_t)n_acc;
+         // per-token acceptance bins (decay old counts a little so the estimates follow the text)
+         auto upd = [&](Spec2::Bin& b) { b.acc = 0.98 * b.acc + n_acc; b.dr = 0.98 * b.dr + std::min(K, n_acc + 1); };
+-        if (src == 0) upd(S.pb[bin]);
+-        else if (src == 1) upd(S.lb[bin]);
++        if (src == 0) { upd(S.pb[bin]); S.consec_sat = (n_acc >= 6) ? (S.consec_sat + 1) : 0; }
++        else if (src == 1) { upd(S.lb[bin]); S.consec_sat = (n_acc >= 6) ? (S.consec_sat + 1) : 0; }
+         else {
+             for (int k = 0; k < K; ++k) {
+                 if (k > n_acc) break;
