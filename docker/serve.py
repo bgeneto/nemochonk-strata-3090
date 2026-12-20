@@ -106,6 +106,7 @@ def ncx_arguments():
         "--vram-reserve-mib", os.environ.get("VRAM_RESERVE_MIB", "256").strip(),
         "--prefix-cache", "1" if _env_bool("PREFIX_CACHE", "1") else "0",
         "--spec", "1" if _env_bool("NCX_SPEC", "1") else "0",
+        "--spec-sample", "1" if _env_bool("NCX_SPEC_SAMPLE", "1") else "0",
     ]
     cpu_experts = os.environ.get("NCX_CPU_EXPERTS", "auto").strip()
     if cpu_experts and cpu_experts.lower() != "auto":
@@ -121,7 +122,7 @@ def main():
     if backend == "ncx":
         engine = NCX_ENGINE
         args = ncx_arguments()
-        if sys.argv[1:] and sys.argv[1] in ("run", "s5check", "spec2", "--bench"):
+        if sys.argv[1:] and sys.argv[1] in ("run", "s5check", "spec2", "spectest", "--bench"):
             sub = "run" if sys.argv[1] == "--bench" else sys.argv[1]
             os.execv(engine, [engine, sub, *args, *sys.argv[2:]])
         if sys.argv[1:]:

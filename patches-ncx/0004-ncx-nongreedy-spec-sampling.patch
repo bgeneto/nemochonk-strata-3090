@@ -1,0 +1,542 @@
+diff --git a/engine/src/nemochonk/ncx/ncx_main.cu b/engine/src/nemochonk/ncx/ncx_main.cu
+index 5d75ac9..cad984b 100644
+--- a/engine/src/nemochonk/ncx/ncx_main.cu
++++ b/engine/src/nemochonk/ncx/ncx_main.cu
+@@ -2711,6 +2711,7 @@ int main(int argc, char** argv) {
+         if (cmd.empty()) { std::fprintf(stderr, "ncx: no command (use serve / --serve, --info FILE, --version)\n"); return 1; }
+     }
+     if (cmd == "pptest") return cmd_pptest();  // sp-pp-trunk: INT8 MMA trunk prefill GEMM unit test (no model)
++    if (cmd == "spectest") return cmd_spectest();  // Wave 1: lossless rejection sampling statistical test (no model)
+     if (cmd == "gbench") return ncx::gemv_bench_main();  // trunk GEMV microbench (no model)
+ #if defined(STRATA_USE_HIP)
+     if (cmd == "vmmtest") return ncx_vmmtest();  // elastic KV buffers: independence + kernel write / read-back
+@@ -2751,6 +2752,7 @@ int main(int argc, char** argv) {
+         else if (a == "--vram-reserve-mib") g_vram_reserve_mib = std::atof(nx().c_str());
+         else if (a == "--predict") predict_arg = nx();
+         else if (a == "--spec") spec_arg = std::atoi(nx().c_str());
++        else if (a == "--spec-sample") g_spec_sample = std::atoi(nx().c_str()) != 0 ? 1 : 0;
+         else if (a == "--no-mtp") no_mtp_arg = true;
+         else if (a == "--no-look") no_look_arg = true;
+         else if (a == "--no-pred") no_pred_arg = true;
+@@ -2824,6 +2826,7 @@ int main(int argc, char** argv) {
+         vision_gpu = vision_mode == "gpu" || (vision_mode == "auto" && budget >= 22.0);
+         if (!vision_pack.empty() && vision_gpu) e.vision_gib_plan = 1.9;
+     }
++    if (const char* v = std::getenv("NCX_SPEC_SAMPLE")) g_spec_sample = std::atoi(v) != 0 ? 1 : 0;
+     if (!dmtp_path.empty()) {
+         const double dmtp_kv_gib = (double)ctx * (double)(ATT_HD + ATT_HD + IDX_HD) * 2.0 / 1073741824.0;
+         const double dmtp_tmax_gib = (double)tmax * 7.0 * (double)H * 2.0 / 1073741824.0;
+diff --git a/engine/src/nemochonk/ncx/ncx_serve.inc b/engine/src/nemochonk/ncx/ncx_serve.inc
+index c19ff34..4b3f41c 100644
+--- a/engine/src/nemochonk/ncx/ncx_serve.inc
++++ b/engine/src/nemochonk/ncx/ncx_serve.inc
+@@ -372,12 +372,17 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts,
+         const char* finish = "length";
+         const double tg0 = now_s();
+         unsigned long long pred_drafted = 0, pred_accepted = 0, look_drafted = 0, look_accepted = 0;
+-        // Speculative decode (greedy only): drafts from the client's predicted output and from the history, verified in one window.
+-        // Lossless: the output is what plain decoding gives (row-invariant kernels; CPU experts are off while this runs).
+-        if (temp <= 0.f && g_serve_spec) {
+-            static Spec2* sp = nullptr;  // costs and acceptance estimates carry over from request to request
+-            if (!sp) sp = new Spec2(e);
+-            Spec2& S = *sp;
++        unsigned long long mtp_drafted = 0, mtp_accepted = 0;
++        // Speculative decode (greedy + lossless non-greedy rejection sampling when --spec-sample 1):
++        // drafts from predicted output, history lookup, and DMTP-5 verified in one window.
++        if (g_serve_spec && (temp <= 0.f || g_spec_sample)) {
++            static Spec2* sp_greedy = nullptr;
++            static Spec2* sp_sample = nullptr;
++            Spec2*& sp_slot = (temp <= 0.f) ? sp_greedy : sp_sample;
++            if (!sp_slot) sp_slot = new Spec2(e);
++            Spec2& S = *sp_slot;
++            NcxSampleCfg scfg{temp, top_p, min_p, top_k, &rng};
++            const NcxSampleCfg* scfg_ptr = (temp > 0.f) ? &scfg : nullptr;
+             S.cfg.use_mtp = mtp_live && e.acfg.spec_mtp;  // the MTP cells are filled during prefill and checkpointed (sp-draft)
+             S.cfg.rho0 = e.acfg.spec_rho0;
+             S.cfg.max_t = e.acfg.spec_max_t;
+@@ -408,7 +413,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts,
+                 if (stop_req()) { finish = "stopped"; break; }
+                 S.cfg.max_t = std::max(1, std::min(e.acfg.spec_max_t, e.max_ctx - e.pos - 1));
+                 bool stop = false;
+-                const int n = spec2_cycle(S, y, max_new - gen_cnt, emitted, stop);
++                const int n = spec2_cycle(S, y, max_new - gen_cnt, emitted, stop, scfg_ptr);
+                 live.push_back(y);  // y was fed
+                 for (int i = 0; i + 1 < n; ++i) live.push_back(emitted[(size_t)i]);  // so were the accepted drafts; the last emitted token is not fed yet
+                 for (int i = 0; i < n; ++i) { std::printf("T %d\n", emitted[(size_t)i]); ++gen_cnt; }
+@@ -421,6 +426,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts,
+             if (std::getenv("NCX_SPEC_DEBUG")) std::fprintf(stderr, "[ncx] spec end: live %zu pos %d gen %d finish %s mpos %d\n", live.size(), e.pos, gen_cnt, finish, e.mtp.mpos);
+             pred_drafted = S.st.drafted[0]; pred_accepted = S.st.accepted[0];
+             look_drafted = S.st.drafted[1]; look_accepted = S.st.accepted[1];
++            mtp_drafted = S.st.drafted[2]; mtp_accepted = S.st.accepted[2];
+             next = -1;
+             if (gen_cnt >= max_new && std::strcmp(finish, "stop") != 0 && std::strcmp(finish, "stopped") != 0) finish = "length";
+         }
+@@ -438,13 +444,12 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts,
+         }
+         const double tg_ms = (now_s() - tg0) * 1000.0;
+         add_ckpt();  // end of generation (covers the prompt and every token fed back)
+-        // DONE ... <expert_hits> <expert_lookups> <pred_drafted> <pred_accepted>  (the two last fields: tokens proposed from the request's
+-        // `predict=` ids and how many of them the target accepted; history-lookup drafts are counted on stderr)
+-        std::printf("DONE %d %d %.2f %.2f %s 0 0 %d %llu %llu %llu %llu\n", gen_cnt, n, pp_ms, tg_ms, finish, reused, (unsigned long long)(e.tier.hits - h0),
+-                    (unsigned long long)(e.tier.hits - h0 + e.tier.misses - m0), pred_drafted, pred_accepted);
+-        if (look_drafted || pred_drafted)
+-            std::fprintf(stderr, "[ncx] spec: pred %llu/%llu accepted, lookup %llu/%llu accepted, %d tokens in %.0f ms\n", pred_accepted, pred_drafted, look_accepted, look_drafted,
+-                         gen_cnt, tg_ms);
++        // DONE ... <expert_hits> <expert_lookups> <pred_drafted> <pred_accepted>
++        std::printf("DONE %d %d %.2f %.2f %s %llu %llu %d %llu %llu %llu %llu\n", gen_cnt, n, pp_ms, tg_ms, finish, mtp_accepted, mtp_drafted, reused,
++                    (unsigned long long)(e.tier.hits - h0), (unsigned long long)(e.tier.hits - h0 + e.tier.misses - m0), pred_drafted, pred_accepted);
++        if (look_drafted || pred_drafted || mtp_drafted)
++            std::fprintf(stderr, "[ncx] spec: pred %llu/%llu accepted, lookup %llu/%llu accepted, mtp %llu/%llu accepted, %d tokens in %.0f ms\n",
++                         pred_accepted, pred_drafted, look_accepted, look_drafted, mtp_accepted, mtp_drafted, gen_cnt, tg_ms);
+         std::fflush(stdout);
+     }
+     rd.detach();
+diff --git a/engine/src/nemochonk/ncx/ncx_spec2.inc b/engine/src/nemochonk/ncx/ncx_spec2.inc
+index 0ead839..4d54f37 100644
+--- a/engine/src/nemochonk/ncx/ncx_spec2.inc
++++ b/engine/src/nemochonk/ncx/ncx_spec2.inc
+@@ -15,7 +15,235 @@
+ 
+ 
+ // GDP state history + rollback descriptors for verify windows (the same buffers load_dmtp makes), for runs without the DMTP-5 pack
+-static int g_serve_spec = 0;  // `ncx serve`: speculative decode of greedy requests (--spec 0|1, default auto)
++static int g_spec_sample = 1;  // `ncx serve`: lossless non-greedy speculative rejection sampling (--spec-sample 0|1, NCX_SPEC_SAMPLE)
++static int g_serve_spec = 0;  // `ncx serve`: speculative decode (--spec 0|1, default auto)
++
++struct NcxSampleCfg {
++    float temp = 0.f, top_p = 1.f, min_p = 0.005f;
++    int top_k = 0;
++    std::mt19937_64* rng = nullptr;
++};
++
++struct SparseDist {
++    std::vector<int> ids;
++    std::vector<double> p;
++};
++
++static inline double ncx_sparse_prob(const SparseDist& d, int id) {
++    for (size_t i = 0; i < d.ids.size(); ++i)
++        if (d.ids[i] == id) return d.p[i];
++    return 0.0;
++}
++
++static void ncx_filter_probs(const float* lg, size_t n_vocab, float temp, float top_p, float min_p, int top_k,
++                             SparseDist& out, const int32_t* id_map = nullptr) {
++    out.ids.clear();
++    out.p.clear();
++    if (n_vocab == 0) return;
++    const size_t nc = std::min<size_t>(512, n_vocab);
++    static thread_local std::vector<int> idx;
++    idx.resize(n_vocab);
++    for (size_t i = 0; i < n_vocab; ++i) idx[i] = (int)i;
++    std::partial_sort(idx.begin(), idx.begin() + (ptrdiff_t)nc, idx.end(),
++                      [&](int a, int b) { return lg[(size_t)a] > lg[(size_t)b]; });
++    size_t n = nc;
++    if (top_k > 0) n = std::min(n, (size_t)top_k);
++    const double t_safe = std::max(1e-6, (double)temp);
++    const double mx = (double)lg[(size_t)idx[0]];
++    std::vector<double> p(n);
++    double sum = 0.0;
++    for (size_t i = 0; i < n; ++i) {
++        const double v = std::isfinite(lg[(size_t)idx[i]]) ? std::exp(((double)lg[(size_t)idx[i]] - mx) / t_safe) : 0.0;
++        p[i] = v;
++        sum += v;
++    }
++    if (!(sum > 0.0)) {
++        out.ids.push_back(id_map ? (int)id_map[(size_t)idx[0]] : idx[0]);
++        out.p.push_back(1.0);
++        return;
++    }
++    for (auto& v : p) v /= sum;
++    size_t keep = n;
++    if (min_p > 0.f) {
++        for (size_t i = 0; i < n; ++i) {
++            if (p[i] < (double)min_p * p[0]) { keep = std::max<size_t>(1, i); break; }
++        }
++    }
++    if (top_p < 1.0f) {
++        double c = 0.0;
++        for (size_t i = 0; i < keep; ++i) {
++            c += p[i];
++            if (c >= (double)top_p) { keep = i + 1; break; }
++        }
++    }
++    double tot = 0.0;
++    for (size_t i = 0; i < keep; ++i) tot += p[i];
++    out.ids.reserve(keep);
++    out.p.reserve(keep);
++    for (size_t i = 0; i < keep; ++i) {
++        out.ids.push_back(id_map ? (int)id_map[(size_t)idx[i]] : idx[i]);
++        out.p.push_back(p[i] / tot);
++    }
++}
++
++static int ncx_draw_sparse(const SparseDist& d, std::mt19937_64& rng) {
++    if (d.ids.empty()) return 0;
++    if (d.ids.size() == 1) return d.ids[0];
++    const double r = std::uniform_real_distribution<double>(0.0, 1.0)(rng);
++    double c = 0.0;
++    for (size_t i = 0; i < d.ids.size(); ++i) {
++        c += d.p[i];
++        if (r < c) return d.ids[i];
++    }
++    return d.ids.back();
++}
++
++// Exact Leviathan et al. rejection step. q == nullptr represents a point-mass proposal at draft_tok (LOOK/PRED).
++static bool ncx_leviathan_step(const SparseDist& p, int draft_tok, const SparseDist* q,
++                               std::mt19937_64& rng, int& bonus_out) {
++    const double p_d = ncx_sparse_prob(p, draft_tok);
++    const double u = std::uniform_real_distribution<double>(0.0, 1.0)(rng);
++    if (!q) {
++        if (u < p_d) return true;
++        double sum = 0.0;
++        for (size_t i = 0; i < p.ids.size(); ++i)
++            if (p.ids[i] != draft_tok) sum += p.p[i];
++        if (sum <= 1e-15) { bonus_out = p.ids.empty() ? draft_tok : p.ids[0]; return true; }
++        const double r = std::uniform_real_distribution<double>(0.0, sum)(rng);
++        double c = 0.0;
++        for (size_t i = 0; i < p.ids.size(); ++i) {
++            if (p.ids[i] == draft_tok) continue;
++            c += p.p[i];
++            if (r < c) { bonus_out = p.ids[i]; return false; }
++        }
++        bonus_out = p.ids.back();
++        return false;
++    }
++    const double q_d = ncx_sparse_prob(*q, draft_tok);
++    if (q_d > 0.0) {
++        const double alpha = std::min(1.0, p_d / q_d);
++        if (u < alpha) return true;
++    }
++    static thread_local std::vector<double> res;
++    res.resize(p.ids.size());
++    double sum = 0.0;
++    for (size_t i = 0; i < p.ids.size(); ++i) {
++        const double v = std::max(0.0, p.p[i] - ncx_sparse_prob(*q, p.ids[i]));
++        res[i] = v;
++        sum += v;
++    }
++    if (sum <= 1e-15) {
++        bonus_out = ncx_draw_sparse(p, rng);
++        return false;
++    }
++    const double r = std::uniform_real_distribution<double>(0.0, sum)(rng);
++    double c = 0.0;
++    for (size_t i = 0; i < p.ids.size(); ++i) {
++        if (res[i] <= 0.0) continue;
++        c += res[i];
++        if (r < c) { bonus_out = p.ids[i]; return false; }
++    }
++    bonus_out = p.ids.back();
++    return false;
++}
++
++static double ncx_chi2_pvalue(double x, int df) {
++    if (df <= 0) return 1.0;
++    if (x <= 0.0) return 1.0;
++    // Regularized upper incomplete gamma Q(df/2, x/2) via series / continued fraction
++    const double a = 0.5 * (double)df;
++    const double z = 0.5 * x;
++    const double gln = std::lgamma(a);
++    if (z < a + 1.0) {
++        double ap = a, sum = 1.0 / a, del = sum;
++        for (int n = 1; n <= 200; ++n) {
++            ap += 1.0;
++            del *= z / ap;
++            sum += del;
++            if (std::abs(del) < std::abs(sum) * 1e-12) break;
++        }
++        const double p = sum * std::exp(-z + a * std::log(z) - gln);
++        return std::max(0.0, std::min(1.0, 1.0 - p));
++    }
++    double b = z + 1.0 - a, c = 1.0 / 1e-30, d = 1.0 / b, h = d;
++    for (int i = 1; i <= 200; ++i) {
++        const double an = -(double)i * ((double)i - a);
++        b += 2.0;
++        d = an * d + b;
++        if (std::abs(d) < 1e-30) d = 1e-30;
++        c = b + an / c;
++        if (std::abs(c) < 1e-30) c = 1e-30;
++        d = 1.0 / d;
++        const double del = d * c;
++        h *= del;
++        if (std::abs(del - 1.0) < 1e-12) break;
++    }
++    return std::max(0.0, std::min(1.0, std::exp(-z + a * std::log(z) - gln) * h));
++}
++
++static int cmd_spectest() {
++    struct Case { const char* name; std::vector<int> pids; std::vector<double> pp; bool pm; std::vector<int> qids; std::vector<double> qp; };
++    const std::vector<Case> cases = {
++        {"point_mass_mid",   {10, 20, 30, 40}, {0.45, 0.30, 0.15, 0.10}, true,  {}, {}},
++        {"exact_q_eq_p",     {10, 20, 30, 40}, {0.50, 0.25, 0.15, 0.10}, false, {10, 20, 30, 40}, {0.50, 0.25, 0.15, 0.10}},
++        {"mismatched_q",     {10, 20, 30, 40}, {0.50, 0.25, 0.15, 0.10}, false, {10, 20, 30, 40}, {0.15, 0.45, 0.25, 0.15}},
++        {"subset_vocab_q",   {10, 20, 30, 40, 50}, {0.35, 0.25, 0.20, 0.10, 0.10}, false, {10, 20, 99}, {0.50, 0.30, 0.20}},
++        {"p_draft_zero",     {10, 20, 30},     {0.50, 0.30, 0.20},       false, {99, 10, 20},     {0.60, 0.25, 0.15}},
++        {"p_draft_one",      {10},             {1.0},                    false, {10, 20},         {0.40, 0.60}},
++    };
++    const int DRAWS = 20000;
++    std::mt19937_64 rng(1234567);
++    bool all_ok = true;
++    auto check_case = [&](const char* name, const SparseDist& p, bool pm, const SparseDist& q) {
++        std::unordered_map<int, int> cnt;
++        for (int i = 0; i < DRAWS; ++i) {
++            int d = pm ? p.ids[(size_t)(i % p.ids.size())] : ncx_draw_sparse(q, rng);
++            int bonus = -1;
++            int out = ncx_leviathan_step(p, d, pm ? nullptr : &q, rng, bonus) ? d : bonus;
++            ++cnt[out];
++        }
++        double tv = 0.0, chi2 = 0.0;
++        int stray = 0, bins = 0;
++        for (size_t i = 0; i < p.ids.size(); ++i) {
++            const double obs = (double)cnt[p.ids[i]];
++            const double exp_c = (double)DRAWS * p.p[i];
++            tv += std::abs(obs / (double)DRAWS - p.p[i]);
++            if (exp_c >= 5.0) { chi2 += (obs - exp_c) * (obs - exp_c) / exp_c; ++bins; }
++            cnt.erase(p.ids[i]);
++        }
++        for (const auto& kv : cnt) { stray += kv.second; tv += (double)kv.second / (double)DRAWS; }
++        tv *= 0.5;
++        const double pval = (bins > 1) ? ncx_chi2_pvalue(chi2, bins - 1) : 1.0;
++        const bool ok = (stray == 0) && (tv < 0.015) && (pval > 0.01);
++        std::printf("spectest %-24s draws=%d TV=%.5f chi2_p=%.4f stray=%d %s\n", name, DRAWS, tv, pval, stray, ok ? "PASS" : "FAIL");
++        if (!ok) all_ok = false;
++    };
++    for (const auto& cs : cases) {
++        check_case(cs.name, SparseDist{cs.pids, cs.pp}, cs.pm, SparseDist{cs.qids, cs.qp});
++    }
++    // Parameter matrix over ncx_filter_probs (temp, min_p, top_p, top_k)
++    const size_t V = 64;
++    std::vector<float> lg_p(V), lg_q(V);
++    for (size_t i = 0; i < V; ++i) {
++        lg_p[i] = 4.0f - 0.15f * (float)i + (i == 7 ? 1.1f : 0.f);
++        lg_q[i] = 3.5f - 0.18f * (float)i + (i == 2 ? 1.3f : 0.f) - (i == 7 ? 3.0f : 0.f);
++    }
++    struct Param { const char* name; float temp, min_p, top_p; int top_k; };
++    const std::vector<Param> params = {
++        {"t0.3_mp0_tp1_k0",      0.3f, 0.0f,   1.0f, 0},
++        {"t0.6_mp0.005_tp0.9_k20", 0.6f, 0.005f, 0.9f, 20},
++        {"t1.0_mp0.005_tp1_k0",  1.0f, 0.005f, 1.0f, 0},
++        {"t1.0_mp0_tp0.9_k20",   1.0f, 0.0f,   0.9f, 20},
++    };
++    for (const auto& pm : params) {
++        SparseDist p, q;
++        ncx_filter_probs(lg_p.data(), V, pm.temp, pm.top_p, pm.min_p, pm.top_k, p);
++        ncx_filter_probs(lg_q.data(), V, pm.temp, pm.top_p, pm.min_p, pm.top_k, q);
++        check_case(pm.name, p, false, q);
++    }
++    std::printf("%s spectest\n", all_ok ? "PASS" : "FAIL");
++    return all_ok ? 0 : 1;
++}
+ static void gdp_hist_setup(Engine& e) {
+     Engine::Mtp& m = e.mtp;
+     if (m.d_rb) return;
+@@ -268,11 +496,56 @@ static void mtp_kv_only(Engine& e, const int* tok, const bf16* hidden, int N) {
+ 
+ // Pass 1 (+ Pass 2 when confident) of the DMTP-5 draft: chain of drafts after y_cur; commits the MTP cell of (h_prev, y_cur).
+ // Returns the chain; p1 = probability of the first draft.
+-static void mtp_chain(Engine& e, int y_cur, int rem, std::vector<int>& chain, float& p1_out) {
++static void mtp_chain(Engine& e, int y_cur, int rem, std::vector<int>& chain, float& p1_out,
++                      const NcxSampleCfg* scfg = nullptr, std::vector<SparseDist>* q_out = nullptr) {
+     Engine::Mtp& m = e.mtp;
+     const int EOS = 2;
++    if (q_out) q_out->clear();
++    const bool sampled = (scfg && scfg->rng && scfg->temp > 0.f);
+     e.mtp_forward(&y_cur, m.h_prev, 1, nullptr, true);
+     nc_bf16_linear_f32(e.cb, m.out, m.head, m.d_lg, 1, 32768, H, e.st);
++    if (sampled) {
++        static std::vector<float> lg_host;
++        lg_host.resize(32768);
++        CK(cudaMemcpyAsync(lg_host.data(), m.d_lg, 32768 * sizeof(float), cudaMemcpyDeviceToHost, e.st));
++        CK(cudaStreamSynchronize(e.st));
++        SparseDist q0;
++        ncx_filter_probs(lg_host.data(), 32768, scfg->temp, scfg->top_p, scfg->min_p, scfg->top_k, q0, m.ids32k.data());
++        const int d0 = ncx_draw_sparse(q0, *scfg->rng);
++        const float p1_max = q0.p.empty() ? 0.f : (float)q0.p[0];
++        p1_out = p1_max;
++        chain.assign(1, d0);
++        if (q_out) q_out->push_back(std::move(q0));
++        if (!(p1_max >= m.dcut && d0 != EOS && rem > 1)) return;
++        int d0x4[4] = {d0, d0, d0, d0};
++        e.embed_rows(&d0, 1);
++        nc_rmsnorm_bf16(e.d_emb, m.norm_e, m.pe, 1, H, EPS, e.st);
++        nc_rmsnorm_bf16(m.h_prev, m.norm_h, m.ph, 1, H, EPS, e.st);
++        nc_concat_bf16(m.pe, m.ph, m.pair1, 1, H, e.st);
++        nc_bf16_linear(e.cb, m.pair1, m.lora_A, m.hlow, 1, 4 * 64, 2 * H, e.st);
++        for (int s = 0; s < 4; ++s) nc_bf16_linear(e.cb, m.hlow + s * 64, m.lora_B + (size_t)s * H * 64, m.delta + (size_t)s * H, 1, H, 64, e.st);
++        nc_add_bf16(m.delta, m.slot_pos, m.slot_off, 4 * H, e.st);
++        for (int s = 0; s < 4; ++s) CK(cudaMemcpyAsync(m.hid4 + (size_t)s * H, m.h_prev, (size_t)H * 2, cudaMemcpyDeviceToDevice, e.st));
++        e.mtp_forward(d0x4, m.hid4, 4, m.slot_off, false);
++        nc_bf16_linear_f32(e.cb, m.out, m.head, m.d_lg, 4, 32768, H, e.st);
++        lg_host.resize((size_t)4 * 32768);
++        CK(cudaMemcpyAsync(lg_host.data(), m.d_lg, (size_t)4 * 32768 * sizeof(float), cudaMemcpyDeviceToHost, e.st));
++        CK(cudaStreamSynchronize(e.st));
++        const int max_extra = std::min(4, rem - 1);
++        float cum_conf = std::max(p1_max, 0.5f);
++        for (int s = 0; s < max_extra; ++s) {
++            SparseDist qs;
++            ncx_filter_probs(lg_host.data() + (size_t)s * 32768, 32768, scfg->temp, scfg->top_p, scfg->min_p, scfg->top_k, qs, m.ids32k.data());
++            const float ptop = qs.p.empty() ? 0.f : (float)qs.p[0];
++            cum_conf *= std::max(ptop, 0.35f);
++            if (cum_conf < m.dcut && s > 0) break;
++            const int ds = ncx_draw_sparse(qs, *scfg->rng);
++            chain.push_back(ds);
++            if (q_out) q_out->push_back(std::move(qs));
++            if (ds == EOS) break;
++        }
++        return;
++    }
+     ncx::launch_top8_softmax(m.d_lg, 1, 32768, m.d_tp, m.d_tv, m.d_pm, e.st);
+     CK(cudaMemcpyAsync(m.h_tp, m.d_tp, 8 * 4, cudaMemcpyDeviceToHost, e.st));
+     CK(cudaMemcpyAsync(m.h_pm, m.d_pm, 4, cudaMemcpyDeviceToHost, e.st));
+@@ -354,10 +627,12 @@ static void mtp_chain(Engine& e, int y_cur, int rem, std::vector<int>& chain, fl
+ 
+ // One cycle: y_cur (committed, not yet fed) -> emitted tokens (>= 1; the last one is the new y_cur). Returns false when nothing could be done.
+ // `budget` = how many tokens may still be emitted. stop = an EOS was emitted.
+-static int spec2_cycle(Spec2& S, int y_cur, int budget, std::vector<int>& emitted, bool& stop) {
++static int spec2_cycle(Spec2& S, int y_cur, int budget, std::vector<int>& emitted, bool& stop,
++                       const NcxSampleCfg* scfg = nullptr) {
+     Engine& e = S.e;
+     Engine::Mtp& m = e.mtp;
+     const int EOS = 2;
++    const bool sampled = (scfg && scfg->rng && scfg->temp > 0.f);
+     emitted.clear();
+     stop = false;
+     const bool have_mtp = m.loaded && S.cfg.use_mtp;
+@@ -371,6 +646,7 @@ static int spec2_cycle(Spec2& S, int y_cur, int budget, std::vector<int>& emitte
+     if (!calibrating && budget > 1) c = S.cand_pred(plain_rate);
+     if (!calibrating && budget > 1 && c.src < 0) c = S.cand_look(plain_rate);
+     std::vector<int> chain;
++    std::vector<SparseDist> q_list;
+     int src = -1, bin = 0;
+     bool mtp_cell_done = false;
+     if (c.src >= 0) {
+@@ -382,9 +658,10 @@ static int spec2_cycle(Spec2& S, int y_cur, int budget, std::vector<int>& emitte
+         if (S.mtp_rate_ratio >= S.cfg.mtp_gate || S.since_mtp >= S.cfg.mtp_probe_every) {
+             S.since_mtp = 0;
+             std::vector<int> ch;
++            std::vector<SparseDist> qch;
+             float p1 = 0;
+             const double t0 = now_s();
+-            mtp_chain(e, y_cur, budget, ch, p1);
++            mtp_chain(e, y_cur, budget, ch, p1, scfg, sampled ? &qch : nullptr);
+             S.last_b1 = p1 < 0.25f ? 0 : (p1 < 0.45f ? 1 : (p1 < 0.65f ? 2 : (p1 < 0.85f ? 3 : 4)));
+             const double dt = 1e3 * (now_s() - t0);
+             S.mtp_draft_ms = 0.8 * S.mtp_draft_ms + 0.2 * dt;
+@@ -398,14 +675,22 @@ static int spec2_cycle(Spec2& S, int y_cur, int budget, std::vector<int>& emitte
+                 const double r = E / S.cost(k + 1);
+                 if (r > best) { best = r; k_best = k; }
+             }
+-            if (k_best > 0 && best > plain_rate * (1.0 + S.cfg.mtp_margin)) { chain.assign(ch.begin(), ch.begin() + k_best); src = 2; }
++            if (k_best > 0 && best > plain_rate * (1.0 + S.cfg.mtp_margin)) {
++                chain.assign(ch.begin(), ch.begin() + k_best);
++                if (sampled) q_list.assign(qch.begin(), qch.begin() + std::min<size_t>((size_t)k_best, qch.size()));
++                src = 2;
++            }
+         }
+     }
+     if (have_mtp && !mtp_cell_done) {  // keep the MTP cache in step even when no MTP draft is made this cycle (K/V only)
+         mtp_kv_only(e, &y_cur, m.h_prev, 1);
+     }
+     S.st.t_draft += now_s() - td0;
+-    if ((int)chain.size() > budget - 1) chain.resize((size_t)std::max(0, budget - 1));  // no draft past the last token we may emit
++    if ((int)chain.size() > budget - 1) {
++        const size_t lim = (size_t)std::max(0, budget - 1);
++        chain.resize(lim);  // no draft past the last token we may emit
++        if (q_list.size() > lim) q_list.resize(lim);
++    }
+     const int K = (int)chain.size();
+     // verify window [y_cur, chain...]
+     const double tv0 = now_s();
+@@ -413,23 +698,65 @@ static int spec2_cycle(Spec2& S, int y_cur, int budget, std::vector<int>& emitte
+     std::vector<int> vt((size_t)K + 1);
+     vt[0] = y_cur;
+     for (int i = 0; i < K; ++i) vt[(size_t)i + 1] = chain[(size_t)i];
+-    int am[8];
+-    if (K == 0) {
+-        e.forward(vt.data(), 1);
+-        e.logits(0, 1);
+-        am[0] = e.argmax_row0();
++    int am[8] = {};
++    int n_acc = 0;
++    int bonus = 0;
++    if (!sampled) {
++        if (K == 0) {
++            e.forward(vt.data(), 1);
++            e.logits(0, 1);
++            am[0] = e.argmax_row0();
++        } else {
++            e.record_hist = true;
++            e.forward(vt.data(), K + 1);
++            e.record_hist = false;
++            e.logits(0, K + 1);
++            e.argmax_rows(K + 1, am);
++        }
++        while (n_acc < K && am[n_acc] == chain[(size_t)n_acc]) ++n_acc;
++        bonus = am[n_acc];
+     } else {
+-        e.record_hist = true;
+-        e.forward(vt.data(), K + 1);
+-        e.record_hist = false;
+-        e.logits(0, K + 1);
+-        e.argmax_rows(K + 1, am);
++        static std::vector<float> h_lg;
++        static const bool dbg = std::getenv("NCX_SPEC_DEBUG") != nullptr;
++        const size_t need = (size_t)(K + 1) * VOCAB;
++        h_lg.resize(need);
++        if (K == 0) {
++            e.forward(vt.data(), 1);
++            e.logits(0, 1);
++        } else {
++            e.record_hist = true;
++            e.forward(vt.data(), K + 1);
++            e.record_hist = false;
++            e.logits(0, K + 1);
++        }
++        const double td2h0 = dbg ? now_s() : 0.0;
++        CK(cudaMemcpyAsync(h_lg.data(), e.d_logits, need * sizeof(float), cudaMemcpyDeviceToHost, e.st));
++        CK(cudaStreamSynchronize(e.st));
++        const double ts0 = dbg ? now_s() : 0.0;
++        SparseDist pj;
++        for (int j = 0; j < K; ++j) {
++            ncx_filter_probs(h_lg.data() + (size_t)j * VOCAB, VOCAB, scfg->temp, scfg->top_p, scfg->min_p, scfg->top_k, pj);
++            const SparseDist* qptr = (src == 2 && j < (int)q_list.size()) ? &q_list[(size_t)j] : nullptr;
++            int rej_tok = 0;
++            if (ncx_leviathan_step(pj, chain[(size_t)j], qptr, *scfg->rng, rej_tok)) {
++                ++n_acc;
++            } else {
++                bonus = rej_tok;
++                break;
++            }
++        }
++        if (n_acc == K) {
++            ncx_filter_probs(h_lg.data() + (size_t)K * VOCAB, VOCAB, scfg->temp, scfg->top_p, scfg->min_p, scfg->top_k, pj);
++            bonus = ncx_draw_sparse(pj, *scfg->rng);
++        }
++        if (dbg && (S.st.cycles % 16 == 0)) {
++            std::fprintf(stderr, "[spec-dbg] src=%d K=%d acc=%d fwd=%.2fms d2h=%.2fms sample=%.2fms\n", src, K, n_acc,
++                         1e3 * (td2h0 - tv0), 1e3 * (ts0 - td2h0), 1e3 * (now_s() - ts0));
++        }
+     }
+-    int n_acc = 0;
+-    while (n_acc < K && am[n_acc] == chain[(size_t)n_acc]) ++n_acc;
+     // an accepted draft that is an EOS ends the answer there; and no more than the budget may be committed: roll the state back to that row, so the engine state
+-    // (position, recurrent state) is exactly what a plain run has at the end (the EOS is never fed). The bonus is am[n_acc] == that draft.
+-    for (int j = 0; j < n_acc; ++j) if (chain[(size_t)j] == EOS) { n_acc = j; break; }
++    // (position, recurrent state) is exactly what a plain run has at the end (the EOS is never fed). The bonus is the draft/bonus token at n_acc.
++    for (int j = 0; j < n_acc; ++j) if (chain[(size_t)j] == EOS) { n_acc = j; bonus = EOS; break; }
+     if (n_acc > budget - 1) n_acc = std::max(0, budget - 1);
+     if (K > 0) nc_rollback_copy(m.d_rb, m.n_rb, n_acc, m.rb_max, e.st);
+     e.pos = pos0 + n_acc + 1;  // the window advanced pos by K + 1: back to "after y_cur + the accepted drafts"
+@@ -443,8 +770,8 @@ static int spec2_cycle(Spec2& S, int y_cur, int budget, std::vector<int>& emitte
+         if (chain[(size_t)j] == EOS) stop = true;
+     }
+     if (!stop && (int)emitted.size() < budget) {
+-        emitted.push_back(am[n_acc]);
+-        if (am[n_acc] == EOS) stop = true;
++        emitted.push_back(bonus);
++        if (bonus == EOS) stop = true;
+     }
+     // accounting + estimates
+     S.st.emitted += emitted.size();
