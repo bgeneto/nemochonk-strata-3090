@@ -1,0 +1,339 @@
+diff --git a/engine/src/nemochonk/nc_kernels.cu b/engine/src/nemochonk/nc_kernels.cu
+index cb0f753..00be5d7 100644
+--- a/engine/src/nemochonk/nc_kernels.cu
++++ b/engine/src/nemochonk/nc_kernels.cu
+@@ -1609,7 +1609,7 @@ __global__ void k_gdp_recurrence_128x8(
+     float* __restrict__ ssm_state,                // [H, 64, 128]
+     __nv_bfloat16* __restrict__ out,              // [T, H, 64]
+     int T, int H, int n_hh, float decay_lower_bound,
+-    float* __restrict__ ssm_hist, bool neg_exp_a_prebaked, bool hh_outer) {
++    void* __restrict__ ssm_hist, bool neg_exp_a_prebaked, bool hh_outer, bool hist_bf16) {
+ 
+     const int h       = blockIdx.x;
+     const int dv_base = blockIdx.y * 8;
+@@ -1686,9 +1686,15 @@ __global__ void k_gdp_recurrence_128x8(
+             out[((int64_t)t * H + h) * 64 + dv_base + dk] = nc_f32_to_bf16_dev(o_val);
+         }
+         if (ssm_hist != nullptr) {
+-            float* hist_h = ssm_hist + ((int64_t)t * H + h) * 64 * 128;
+-            #pragma unroll
+-            for (int r = 0; r < 8; ++r) hist_h[(int64_t)(dv_base + r) * 128 + dk] = s[r];
++            if (hist_bf16) {
++                __nv_bfloat16* hist_h = reinterpret_cast<__nv_bfloat16*>(ssm_hist) + ((int64_t)t * H + h) * 64 * 128;
++                #pragma unroll
++                for (int r = 0; r < 8; ++r) hist_h[(int64_t)(dv_base + r) * 128 + dk] = nc_f32_to_bf16_dev(s[r]);
++            } else {
++                float* hist_h = reinterpret_cast<float*>(ssm_hist) + ((int64_t)t * H + h) * 64 * 128;
++                #pragma unroll
++                for (int r = 0; r < 8; ++r) hist_h[(int64_t)(dv_base + r) * 128 + dk] = s[r];
++            }
+         }
+         __syncthreads();
+     }
+@@ -1712,7 +1718,7 @@ __global__ void k_gdp_recurrence_warp128x8(
+     float* __restrict__ ssm_state,                // [H, dv, 128]
+     __nv_bfloat16* __restrict__ out,              // [T, H, dv]
+     int T, int H, int dv, int n_hh, float decay_lower_bound,
+-    float* __restrict__ ssm_hist, bool neg_exp_a_prebaked, bool hh_outer) {
++    void* __restrict__ ssm_hist, bool neg_exp_a_prebaked, bool hh_outer, bool hist_bf16) {
+ 
+     const int h    = blockIdx.x;
+     const int wid  = threadIdx.x >> 5;   // 0..3: 4 warps/block x 2 dv rows = 8 dv rows/block
+@@ -1770,9 +1776,15 @@ __global__ void k_gdp_recurrence_warp128x8(
+             *reinterpret_cast<uint32_t*>(out + ((int64_t)t * H + h) * dv + dv0) = nc_f32x2_to_bf162_bits(o0, o1);
+         }
+         if (ssm_hist != nullptr) {
+-            float4* hist4 = reinterpret_cast<float4*>(ssm_hist + ((int64_t)t * H + h) * dv * 128);
+-            hist4[(int64_t)dv0 * 32 + lane] = s0;
+-            hist4[(int64_t)(dv0 + 1) * 32 + lane] = s1;
++            if (hist_bf16) {
++                uint2* h2 = reinterpret_cast<uint2*>(reinterpret_cast<__nv_bfloat16*>(ssm_hist) + ((int64_t)t * H + h) * dv * 128);
++                h2[(int64_t)dv0 * 32 + lane] = make_uint2(nc_f32x2_to_bf162_bits(s0.x, s0.y), nc_f32x2_to_bf162_bits(s0.z, s0.w));
++                h2[(int64_t)(dv0 + 1) * 32 + lane] = make_uint2(nc_f32x2_to_bf162_bits(s1.x, s1.y), nc_f32x2_to_bf162_bits(s1.z, s1.w));
++            } else {
++                float4* hist4 = reinterpret_cast<float4*>(reinterpret_cast<float*>(ssm_hist) + ((int64_t)t * H + h) * dv * 128);
++                hist4[(int64_t)dv0 * 32 + lane] = s0;
++                hist4[(int64_t)(dv0 + 1) * 32 + lane] = s1;
++            }
+         }
+     }
+ 
+@@ -1785,7 +1797,7 @@ void nc_gdp_recurrence(const __nv_bfloat16* q, const __nv_bfloat16* k, const __n
+                        const float* A_log, const float* dt_bias,
+                        float* ssm_state, __nv_bfloat16* out,
+                        int T, int n_heads, int dk, int dv, int n_hh, float decay_lower_bound, cudaStream_t stream,
+-                       float* ssm_hist, bool neg_exp_a_prebaked, bool hh_outer) {
++                       void* ssm_hist, bool neg_exp_a_prebaked, bool hh_outer, bool hist_bf16) {
+     dim3 grid(n_heads, dv / 8);
+     const bool aligned =
+         ((((uintptr_t)ssm_state | (ssm_hist ? (uintptr_t)ssm_hist : 0u)) & 15u) == 0u) &&
+@@ -1794,12 +1806,12 @@ void nc_gdp_recurrence(const __nv_bfloat16* q, const __nv_bfloat16* k, const __n
+     if (dk == 128 && (dv & 7) == 0 && aligned) {
+         ncpdl::launch(k_gdp_recurrence_warp128x8, grid, dim3(128), 0, stream,
+             q, k, v, decay_raw, beta_raw, A_log, dt_bias, ssm_state, out, T, n_heads, dv, n_hh,
+-            decay_lower_bound, ssm_hist, neg_exp_a_prebaked, hh_outer);
++            decay_lower_bound, ssm_hist, neg_exp_a_prebaked, hh_outer, hist_bf16);
+         return;
+     }
+     k_gdp_recurrence_128x8<<<grid, 128, 0, stream>>>(
+         q, k, v, decay_raw, beta_raw, A_log, dt_bias, ssm_state, out, T, n_heads, n_hh,
+-        decay_lower_bound, ssm_hist, neg_exp_a_prebaked, hh_outer);
++        decay_lower_bound, ssm_hist, neg_exp_a_prebaked, hh_outer, hist_bf16);
+ }
+ 
+ // ============================================================================
+@@ -5062,10 +5074,24 @@ void nc_wait_flag_ge(const volatile uint32_t* d_flag_dev, uint32_t want_val, cud
+ 
+ __global__ void k_rollback_copy(const NcRollbackDesc* __restrict__ desc, int accepted) {
+     const NcRollbackDesc r = desc[blockIdx.y];
+-    const uint8_t* src = static_cast<const uint8_t*>(r.hist) + (size_t)accepted * r.bytes;
+-    uint8_t* dst = static_cast<uint8_t*>(r.dst);
+     const size_t stride = (size_t)gridDim.x * blockDim.x;
+     const size_t tid = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
++    if (r.flags & 1u) {
++        const size_t n_elem = r.bytes / 4;
++        const size_t sbytes = r.bytes / 2;
++        const __nv_bfloat16* s1 = reinterpret_cast<const __nv_bfloat16*>(static_cast<const uint8_t*>(r.hist) + (size_t)accepted * sbytes);
++        float* d1 = static_cast<float*>(r.dst);
++        if ((((uintptr_t)s1 | (uintptr_t)d1) & 7u) == 0 && (n_elem & 1u) == 0) {
++            const uint32_t* s2 = reinterpret_cast<const uint32_t*>(s1);
++            float2* d2 = reinterpret_cast<float2*>(d1);
++            for (size_t i = tid; i < n_elem / 2; i += stride) d2[i] = nc_bf162_to_f32x2_dev(s2[i]);
++        } else {
++            for (size_t i = tid; i < n_elem; i += stride) d1[i] = nc_bf16_to_f32_dev(s1[i]);
++        }
++        return;
++    }
++    const uint8_t* src = static_cast<const uint8_t*>(r.hist) + (size_t)accepted * r.bytes;
++    uint8_t* dst = static_cast<uint8_t*>(r.dst);
+     if ((((uintptr_t)src | (uintptr_t)dst | (uintptr_t)r.bytes) & 15u) == 0) {
+         const uint4* s4 = reinterpret_cast<const uint4*>(src);
+         uint4* d4 = reinterpret_cast<uint4*>(dst);
+diff --git a/engine/src/nemochonk/nc_kernels.cuh b/engine/src/nemochonk/nc_kernels.cuh
+index 72aaf38..42a3251 100644
+--- a/engine/src/nemochonk/nc_kernels.cuh
++++ b/engine/src/nemochonk/nc_kernels.cuh
+@@ -193,7 +193,7 @@ void nc_gdp_recurrence(const __nv_bfloat16* q, const __nv_bfloat16* k, const __n
+                        const float* A_log, const float* dt_bias,
+                        float* ssm_state, __nv_bfloat16* out,
+                        int T, int n_heads, int dk, int dv, int n_hh, float decay_lower_bound, cudaStream_t stream,
+-                       float* ssm_hist = nullptr, bool neg_exp_a_prebaked = false, bool hh_outer = false);
++                       void* ssm_hist = nullptr, bool neg_exp_a_prebaked = false, bool hh_outer = false, bool hist_bf16 = false);
+ 
+ // sp-mega: conv1d+SiLU + recurrence + gated o-norm of one decode token (T = 1) in one launch (bit-identical to the three launches)
+ void nc_gdp_t1_fused(const __nv_bfloat16* q_in, __nv_bfloat16* q_st, const __nv_bfloat16* q_w,
+@@ -375,6 +375,8 @@ struct NcRollbackDesc {
+     void* dst;
+     const void* hist;
+     unsigned long long bytes;
++    uint32_t flags;  // bit 0: unpack BF16 hist -> FP32 dst (Wave 4A)
++    uint32_t pad;
+ };
+ void nc_rollback_copy(const NcRollbackDesc* d_desc, int n_desc, int accepted, size_t max_bytes, cudaStream_t stream);
+ 
+diff --git a/engine/src/nemochonk/ncx/ncx_dmtp.inc b/engine/src/nemochonk/ncx/ncx_dmtp.inc
+index 94eddcc..af75573 100644
+--- a/engine/src/nemochonk/ncx/ncx_dmtp.inc
++++ b/engine/src/nemochonk/ncx/ncx_dmtp.inc
+@@ -142,11 +142,11 @@ bool Engine::load_dmtp(const std::string& path) {
+         g.q_hist = dalloc<bf16>((size_t)HIST_SLOTS * DQ * 3, &bytes_state);
+         g.k_hist = dalloc<bf16>((size_t)HIST_SLOTS * DK * 3, &bytes_state);
+         g.v_hist = dalloc<bf16>((size_t)HIST_SLOTS * DV * 3, &bytes_state);
+-        g.ssm_hist = dalloc<float>((size_t)HIST_SLOTS * GDP_HEADS * GDP_V * GDP_QK, &bytes_state);
+-        desc.push_back({g.q_conv, g.q_hist, (unsigned long long)DQ * 3 * 2});
+-        desc.push_back({g.k_conv, g.k_hist, (unsigned long long)DK * 3 * 2});
+-        desc.push_back({g.v_conv, g.v_hist, (unsigned long long)DV * 3 * 2});
+-        desc.push_back({g.ssm, g.ssm_hist, (unsigned long long)GDP_HEADS * GDP_V * GDP_QK * 4});
++        g.ssm_hist = dalloc<uint8_t>((size_t)HIST_SLOTS * GDP_HEADS * GDP_V * GDP_QK * (g_gdp_hist_bf16 ? 2 : 4), &bytes_state);
++        desc.push_back({g.q_conv, g.q_hist, (unsigned long long)DQ * 3 * 2, 0u, 0u});
++        desc.push_back({g.k_conv, g.k_hist, (unsigned long long)DK * 3 * 2, 0u, 0u});
++        desc.push_back({g.v_conv, g.v_hist, (unsigned long long)DV * 3 * 2, 0u, 0u});
++        desc.push_back({g.ssm, g.ssm_hist, (unsigned long long)GDP_HEADS * GDP_V * GDP_QK * 4, g_gdp_hist_bf16 ? 1u : 0u, 0u});
+     }
+     m.n_rb = (int)desc.size();
+     m.rb_max = (size_t)GDP_HEADS * GDP_V * GDP_QK * 4;
+diff --git a/engine/src/nemochonk/ncx/ncx_main.cu b/engine/src/nemochonk/ncx/ncx_main.cu
+index b8be779..90339b5 100644
+--- a/engine/src/nemochonk/ncx/ncx_main.cu
++++ b/engine/src/nemochonk/ncx/ncx_main.cu
+@@ -22,9 +22,7 @@
+ #include "nc_pdl.cuh"
+ #include "nc_dense_lowbit_sm86.cuh"
+ 
+-#ifndef NCX_VERSION
+-#define NCX_VERSION "0.2.35-ncx"
+-#endif
++static int g_gdp_hist_bf16 = 1;  // Wave 4A: --gdp-hist-bf16 0|1 / NCX_GDP_HIST_BF16
+ 
+ #include <algorithm>
+ #include <atomic>
+@@ -166,7 +164,7 @@ struct Gdp {
+     float* ssm = nullptr;
+     // speculative verify: state after each of the first HIST_SLOTS tokens of a verify pass (allocated on demand)
+     bf16 *q_hist = nullptr, *k_hist = nullptr, *v_hist = nullptr;
+-    float* ssm_hist = nullptr;
++    void* ssm_hist = nullptr;
+ };
+ struct Dsa {
+     QLin wq, wo;
+@@ -927,7 +925,7 @@ struct Engine {
+             if (pack.find(pre + "attention.w_gdp_in.weight")) ++ngdp;
+             else if (pack.find(pre + "attention.wq.weight")) ++ndsa;
+         }
+-        if (want_hist) state += ngdp * (double)HIST_SLOTS * ((double)(DQ + DK + DV) * 3 * 2 + (double)GDP_HEADS * GDP_V * GDP_QK * 4);  // nc-fastmtp: verify-window state history
++        if (want_hist) state += ngdp * (double)HIST_SLOTS * ((double)(DQ + DK + DV) * 3 * 2 + (double)GDP_HEADS * GDP_V * GDP_QK * (g_gdp_hist_bf16 ? 2 : 4));  // nc-fastmtp / Wave 4A: verify-window state history
+         state += ngdp * ((double)(DQ + DK + DV) * 3 * 2 + (double)GDP_HEADS * GDP_V * GDP_QK * 4);
+         if (!std::getenv("NCX_ELASTIC_KV")) state += ndsa * (double)max_ctx * ((double)kv_row_bytes() * 2.0 + (double)IDX_HD * 2.0);  // elastic KV is mapped as the context grows
+         const double T = Tmax;
+@@ -2155,7 +2153,7 @@ void Engine::run_gdp(Layer& l, int T, bool skip_wo) {
+     if (!use_wy || !nc_gdp_wy_prefill(cb, d_gdp_wy, gdp_wy_bytes, d_gdp_qc, d_gdp_kc, d_gdp_vc, pd, pb, g.A_log, g.dt_bias, g.ssm,
+                                       d_gdp_o, T, GDP_HEADS, -1e30f, st, false, false)) {
+         nc_gdp_recurrence(d_gdp_qc, d_gdp_kc, d_gdp_vc, pd, pb, g.A_log, g.dt_bias, g.ssm, d_gdp_o, T, GDP_HEADS, GDP_QK, GDP_V, GDP_HH,
+-                          -1e30f, st, rec ? g.ssm_hist : nullptr, false, false);
++                          -1e30f, st, rec ? g.ssm_hist : nullptr, false, false, g_gdp_hist_bf16 != 0);
+     }
+     pmark("g_rec");
+     nc_gdp_o_norm_gated(d_gdp_o, pg, g.o_norm, d_gdp_onorm, T, GDP_HEADS, GDP_V, EPS, st);
+@@ -2766,6 +2764,78 @@ static int cmd_kvtest() {
+     return ok_all ? 0 : 1;
+ }
+ 
++static int cmd_gdptest() {
++    const int H0 = GDP_HEADS, DK0 = GDP_QK, DV0 = GDP_V, HH0 = GDP_HH, T = 8;
++    const size_t n_ssm = (size_t)H0 * DV0 * DK0;
++    const size_t q_sz = (size_t)T * H0 * DK0;
++    const size_t k_sz = (size_t)T * H0 * HH0 * DK0;
++    const size_t v_sz = (size_t)T * H0 * HH0 * DV0;
++    const size_t d_sz = (size_t)T * H0;
++    const size_t b_sz = (size_t)T * H0 * HH0;
++    std::mt19937_64 rng(20260401ULL);
++    std::normal_distribution<float> nd(0.0f, 0.25f);
++    std::vector<uint16_t> hq(q_sz), hk(k_sz), hv(v_sz), hd(d_sz), hb(b_sz);
++    std::vector<float> hA(H0), hdt(H0, -0.5f);
++    for (int i = 0; i < H0; ++i) hA[i] = -2.0f - 0.05f * (float)i;
++
++    bf16 *dq, *dk, *dv, *dd, *db, *do_f, *do_b;
++    float *dA, *ddt, *dssm_f, *dssm_b;
++    void *dhist_f, *dhist_b;
++    NcRollbackDesc *drb_f, *drb_b;
++    CK(cudaMalloc(&dq, q_sz * 2)); CK(cudaMalloc(&dk, k_sz * 2)); CK(cudaMalloc(&dv, v_sz * 2));
++    CK(cudaMalloc(&dd, d_sz * 2)); CK(cudaMalloc(&db, b_sz * 2));
++    CK(cudaMalloc(&do_f, (size_t)T * H0 * DV0 * 2)); CK(cudaMalloc(&do_b, (size_t)T * H0 * DV0 * 2));
++    CK(cudaMalloc(&dA, H0 * 4)); CK(cudaMalloc(&ddt, H0 * 4));
++    CK(cudaMalloc(&dssm_f, n_ssm * 4)); CK(cudaMalloc(&dssm_b, n_ssm * 4));
++    CK(cudaMalloc(&dhist_f, (size_t)T * n_ssm * 4)); CK(cudaMalloc(&dhist_b, (size_t)T * n_ssm * 2));
++    CK(cudaMalloc(&drb_f, sizeof(NcRollbackDesc))); CK(cudaMalloc(&drb_b, sizeof(NcRollbackDesc)));
++    CK(cudaMemset(dssm_f, 0, n_ssm * 4)); CK(cudaMemset(dssm_b, 0, n_ssm * 4));
++    CK(cudaMemcpy(dA, hA.data(), H0 * 4, cudaMemcpyHostToDevice));
++    CK(cudaMemcpy(ddt, hdt.data(), H0 * 4, cudaMemcpyHostToDevice));
++    NcRollbackDesc rf{dssm_f, dhist_f, (unsigned long long)(n_ssm * 4), 0u, 0u};
++    NcRollbackDesc rb{dssm_b, dhist_b, (unsigned long long)(n_ssm * 4), 1u, 0u};
++    CK(cudaMemcpy(drb_f, &rf, sizeof(rf), cudaMemcpyHostToDevice));
++    CK(cudaMemcpy(drb_b, &rb, sizeof(rb), cudaMemcpyHostToDevice));
++
++    double max_rel = 0.0;
++    std::vector<float> sf(n_ssm), sb(n_ssm);
++    int total_steps = 0;
++    for (int it = 0; it < 125; ++it) {  // 125 * 8 = 1000 steps + random rollback 0..7
++        for (auto& x : hq) x = __bfloat16_as_ushort(__float2bfloat16(nd(rng)));
++        for (auto& x : hk) x = __bfloat16_as_ushort(__float2bfloat16(nd(rng)));
++        for (auto& x : hv) x = __bfloat16_as_ushort(__float2bfloat16(nd(rng)));
++        for (auto& x : hd) x = __bfloat16_as_ushort(__float2bfloat16(nd(rng)));
++        for (auto& x : hb) x = __bfloat16_as_ushort(__float2bfloat16(nd(rng)));
++        CK(cudaMemcpy(dq, hq.data(), q_sz * 2, cudaMemcpyHostToDevice));
++        CK(cudaMemcpy(dk, hk.data(), k_sz * 2, cudaMemcpyHostToDevice));
++        CK(cudaMemcpy(dv, hv.data(), v_sz * 2, cudaMemcpyHostToDevice));
++        CK(cudaMemcpy(dd, hd.data(), d_sz * 2, cudaMemcpyHostToDevice));
++        CK(cudaMemcpy(db, hb.data(), b_sz * 2, cudaMemcpyHostToDevice));
++        nc_gdp_recurrence(dq, dk, dv, dd, db, dA, ddt, dssm_f, do_f, T, H0, DK0, DV0, HH0, -1e30f, 0, dhist_f, false, false, false);
++        nc_gdp_recurrence(dq, dk, dv, dd, db, dA, ddt, dssm_b, do_b, T, H0, DK0, DV0, HH0, -1e30f, 0, dhist_b, false, false, true);
++        const int n_acc = (int)(rng() % T);
++        nc_rollback_copy(drb_f, 1, n_acc, n_ssm * 4, 0);
++        nc_rollback_copy(drb_b, 1, n_acc, n_ssm * 4, 0);
++        CK(cudaDeviceSynchronize());
++        if (it % 25 == 24 || it == 124) {
++            CK(cudaMemcpy(sf.data(), dssm_f, n_ssm * 4, cudaMemcpyDeviceToHost));
++            CK(cudaMemcpy(sb.data(), dssm_b, n_ssm * 4, cudaMemcpyDeviceToHost));
++            double e2 = 0.0, n2 = 0.0;
++            for (size_t i = 0; i < n_ssm; ++i) { double d = (double)sf[i] - (double)sb[i]; e2 += d * d; n2 += (double)sf[i] * (double)sf[i]; }
++            double rel = (n2 > 0.0) ? std::sqrt(e2 / n2) : 0.0;
++            max_rel = std::max(max_rel, rel);
++        }
++        total_steps += T;
++    }
++    cudaError_t err = cudaGetLastError();
++    cudaFree(dq); cudaFree(dk); cudaFree(dv); cudaFree(dd); cudaFree(db); cudaFree(do_f); cudaFree(do_b);
++    cudaFree(dA); cudaFree(ddt); cudaFree(dssm_f); cudaFree(dssm_b); cudaFree(dhist_f); cudaFree(dhist_b);
++    cudaFree(drb_f); cudaFree(drb_b);
++    const bool ok = (err == cudaSuccess) && (max_rel < 5e-3);
++    std::printf("gdptest_4a steps=%d max_relL2=%.6e err=%d %s\n", total_steps, max_rel, (int)err, ok ? "PASS" : "FAIL");
++    return ok ? 0 : 1;
++}
++
+ int main(int argc, char** argv) {
+     if (argc < 2) { std::fprintf(stderr, "usage: ncx s5check|run|golden|dumptaps --model PACK ...\n"); return 1; }
+     {   // host wake-up policy of the per-layer router sync (NCX_SCHED=auto|spin|yield|block; spin measured no faster on the 3090 box)
+@@ -2803,6 +2873,7 @@ int main(int argc, char** argv) {
+         return cmd_sampletest(bench);
+     }
+     if (cmd == "kvtest") return cmd_kvtest();  // Wave 3: BF16 vs Q8_0 DSA KV cache test (no model)
++    if (cmd == "gdptest") return cmd_gdptest();  // Wave 4A: BF16 ssm_hist rollback test (no model)
+     if (cmd == "gbench") return ncx::gemv_bench_main();  // trunk GEMV microbench (no model)
+ #if defined(STRATA_USE_HIP)
+     if (cmd == "vmmtest") return ncx_vmmtest();  // elastic KV buffers: independence + kernel write / read-back
+@@ -2815,6 +2886,7 @@ int main(int argc, char** argv) {
+     double vram_cap = 0, ram_gib_arg = -1, plan_total = 0, vram_cap1 = 0, peer_share0_arg = -1;
+     int peer_dev_arg = -1;
+     bool peer_staged_arg = false;
++    if (const char* v = std::getenv("NCX_GDP_HIST_BF16")) g_gdp_hist_bf16 = std::atoi(v) != 0 ? 1 : 0;
+     for (int i = arg_start; i < argc; ++i) {
+         std::string a = argv[i];
+         auto nx = [&]() { return std::string(i + 1 < argc ? argv[++i] : ""); };
+@@ -2850,6 +2922,7 @@ int main(int argc, char** argv) {
+         else if (a == "--spec") spec_arg = std::atoi(nx().c_str());
+         else if (a == "--spec-sample") g_spec_sample = std::atoi(nx().c_str()) != 0 ? 1 : 0;
+         else if (a == "--gpu-sample") g_gpu_sample = std::atoi(nx().c_str()) != 0 ? 1 : 0;
++        else if (a == "--gdp-hist-bf16") g_gdp_hist_bf16 = std::atoi(nx().c_str()) != 0 ? 1 : 0;
+         else if (a == "--no-mtp") no_mtp_arg = true;
+         else if (a == "--no-look") no_look_arg = true;
+         else if (a == "--no-pred") no_pred_arg = true;
+@@ -2925,6 +2998,7 @@ int main(int argc, char** argv) {
+     }
+     if (const char* v = std::getenv("NCX_SPEC_SAMPLE")) g_spec_sample = std::atoi(v) != 0 ? 1 : 0;
+     if (const char* v = std::getenv("NCX_GPU_SAMPLE")) g_gpu_sample = std::atoi(v) != 0 ? 1 : 0;
++    std::fprintf(stderr, "[ncx] gdp_hist=%s\n", g_gdp_hist_bf16 ? "bf16" : "fp32");
+     if (kv_arg == "bf16" || kv_arg == "BF16") e.kv_type = NcKvType::BF16;
+     else if (kv_arg == "q8_0" || kv_arg == "Q8_0" || kv_arg == "q8") e.kv_type = NcKvType::Q8_0;
+     else { std::fprintf(stderr, "ncx: unknown --kv '%s' (expected bf16 or q8_0)\n", kv_arg.c_str()); return 1; }
+@@ -2933,7 +3007,8 @@ int main(int argc, char** argv) {
+     if (!dmtp_path.empty()) {
+         const double dmtp_kv_gib = (double)ctx * (double)(e.kv_row_bytes() * 2 + (size_t)IDX_HD * 2) / 1073741824.0;
+         const double dmtp_tmax_gib = (double)tmax * 7.0 * (double)H * 2.0 / 1073741824.0;
+-        e.mtp_gib_plan = 1.55 + dmtp_kv_gib + dmtp_tmax_gib;
++        const double hist_save_gib = g_gdp_hist_bf16 ? (32.0 * (double)HIST_SLOTS * (double)GDP_HEADS * (double)GDP_V * (double)GDP_QK * 2.0 / 1073741824.0) : 0.0;
++        e.mtp_gib_plan = 1.55 + dmtp_kv_gib + dmtp_tmax_gib - hist_save_gib;
+     }
+     if (!e.load(model, ctx, tmax)) return 1;
+     if (!dmtp_path.empty() && !e.load_dmtp(dmtp_path)) return 1;
+diff --git a/engine/src/nemochonk/ncx/ncx_spec2.inc b/engine/src/nemochonk/ncx/ncx_spec2.inc
+index ae3fbd1..e3a48f0 100644
+--- a/engine/src/nemochonk/ncx/ncx_spec2.inc
++++ b/engine/src/nemochonk/ncx/ncx_spec2.inc
+@@ -255,12 +255,12 @@ static void gdp_hist_setup(Engine& e) {
+             g.q_hist = e.dalloc<bf16>((size_t)HIST_SLOTS * DQ * 3, &e.bytes_state);
+             g.k_hist = e.dalloc<bf16>((size_t)HIST_SLOTS * DK * 3, &e.bytes_state);
+             g.v_hist = e.dalloc<bf16>((size_t)HIST_SLOTS * DV * 3, &e.bytes_state);
+-            g.ssm_hist = e.dalloc<float>((size_t)HIST_SLOTS * GDP_HEADS * GDP_V * GDP_QK, &e.bytes_state);
++            g.ssm_hist = e.dalloc<uint8_t>((size_t)HIST_SLOTS * GDP_HEADS * GDP_V * GDP_QK * (g_gdp_hist_bf16 ? 2 : 4), &e.bytes_state);
+         }
+-        desc.push_back({g.q_conv, g.q_hist, (unsigned long long)DQ * 3 * 2});
+-        desc.push_back({g.k_conv, g.k_hist, (unsigned long long)DK * 3 * 2});
+-        desc.push_back({g.v_conv, g.v_hist, (unsigned long long)DV * 3 * 2});
+-        desc.push_back({g.ssm, g.ssm_hist, (unsigned long long)GDP_HEADS * GDP_V * GDP_QK * 4});
++        desc.push_back({g.q_conv, g.q_hist, (unsigned long long)DQ * 3 * 2, 0u, 0u});
++        desc.push_back({g.k_conv, g.k_hist, (unsigned long long)DK * 3 * 2, 0u, 0u});
++        desc.push_back({g.v_conv, g.v_hist, (unsigned long long)DV * 3 * 2, 0u, 0u});
++        desc.push_back({g.ssm, g.ssm_hist, (unsigned long long)GDP_HEADS * GDP_V * GDP_QK * 4, g_gdp_hist_bf16 ? 1u : 0u, 0u});
+     }
+     m.n_rb = (int)desc.size();
+     m.rb_max = (size_t)GDP_HEADS * GDP_V * GDP_QK * 4;

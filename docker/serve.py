@@ -109,6 +109,7 @@ def ncx_arguments():
         "--spec-sample", "1" if _env_bool("NCX_SPEC_SAMPLE", "1") else "0",
         "--gpu-sample", "1" if _env_bool("NCX_GPU_SAMPLE", "1") else "0",
         "--kv-type", os.environ.get("NCX_KV_TYPE", "q8_0").strip().lower(),
+        "--gdp-hist-bf16", "1" if _env_bool("NCX_GDP_HIST_BF16", "1") else "0",
     ]
     cpu_experts = os.environ.get("NCX_CPU_EXPERTS", "auto").strip()
     if cpu_experts and cpu_experts.lower() != "auto":
@@ -124,7 +125,7 @@ def main():
     if backend == "ncx":
         engine = NCX_ENGINE
         args = ncx_arguments()
-        if sys.argv[1:] and sys.argv[1] in ("run", "s5check", "spec2", "spectest", "sampletest", "kvtest", "--bench"):
+        if sys.argv[1:] and sys.argv[1] in ("run", "s5check", "spec2", "spectest", "sampletest", "kvtest", "gdptest", "--bench"):
             sub = "run" if sys.argv[1] == "--bench" else sys.argv[1]
             os.execv(engine, [engine, sub, *args, *sys.argv[2:]])
         if sys.argv[1:]:
