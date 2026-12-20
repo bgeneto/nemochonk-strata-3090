@@ -1,8 +1,14 @@
 name: nemochonk-strata-3090
 services:
   server:
-    mem_limit: ${HOST_MEMORY_LIMIT:-28g}
-    memswap_limit: ${HOST_MEMORY_LIMIT:-28g}
+    mem_limit: ${HOST_MEMORY_LIMIT:-64g}
+    memswap_limit: ${HOST_MEMORY_LIMIT:-64g}
+    ulimits:
+      memlock:
+        soft: -1
+        hard: -1
+    # On multi-socket/NUMA servers, uncomment and pin CPUs to the GPU's local NUMA node (check `nvidia-smi topo -m`):
+    # cpuset: "0-15"
     build:
       context: .
       args:
@@ -16,7 +22,7 @@ services:
       timeout: 5s
       retries: 3
     environment:
-      ENGINE_BACKEND: ${ENGINE_BACKEND:-sm86}
+      ENGINE_BACKEND: ${ENGINE_BACKEND:-ncx}
       STRATA_API_KEY: ${API_KEY:-}
       MODEL_ALIAS: ${MODEL_ALIAS:-nemochonk-nano-95b-a7b}
       MMPROJ_FILE: ${MMPROJ_FILE-mmproj-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf}
@@ -26,29 +32,29 @@ services:
       DMTP5_FILE: ${DMTP5_FILE-NemoChonk-Nano-95B-A7B-DMTP5.strata}
       VISION_PACK: ${VISION_PACK-NemoChonk-Nano-95B-A7B-Vision.strata}
       VISION_MODE: ${VISION_MODE:-cpu}
-      NCX_RAM_GIB: ${NCX_RAM_GIB:-18}
+      NCX_RAM_GIB: ${NCX_RAM_GIB:-32}
       NCX_CPU_EXPERTS: ${NCX_CPU_EXPERTS:-auto}
-      VRAM_RESERVE_MIB: ${VRAM_RESERVE_MIB:-512}
+      VRAM_RESERVE_MIB: ${VRAM_RESERVE_MIB:-256}
       NCX_SPEC: ${NCX_SPEC:-1}
       PREFIX_CACHE: ${PREFIX_CACHE:-1}
-      CONTEXT_TOKENS: ${CONTEXT_TOKENS:-8192}
+      CONTEXT_TOKENS: ${CONTEXT_TOKENS:-65536}
       PREFILL_CHUNK: ${PREFILL_CHUNK:-256}
-      HOST_EXPERT_MODE: ${HOST_EXPERT_MODE:-mmap}
-      FREEZE_CACHE: ${FREEZE_CACHE:-1}
+      HOST_EXPERT_MODE: ${HOST_EXPERT_MODE:-ram}
+      FREEZE_CACHE: ${FREEZE_CACHE:-0}
       CPU_Q8: ${CPU_Q8:-1}
       SPLIT_EARLY_CPU: ${SPLIT_EARLY_CPU:-1}
-      VRAM_RESERVE_GIB: ${VRAM_RESERVE_GIB:-0.75}
+      VRAM_RESERVE_GIB: ${VRAM_RESERVE_GIB:-0.35}
       CPU_THREADS: ${CPU_THREADS:-16}
       FIXED_SLOTS: ${FIXED_SLOTS:-}
       EXPERT_PROFILE: ${EXPERT_PROFILE:-}
-      STAGE_MIN: ${STAGE_MIN:-0}
-      STAGE_BATCH: ${STAGE_BATCH:-0}
-      CACHE_WARM: ${CACHE_WARM:-0}
+      STAGE_MIN: ${STAGE_MIN:-2}
+      STAGE_BATCH: ${STAGE_BATCH:-4}
+      CACHE_WARM: ${CACHE_WARM:-1}
       CACHE_BUDGET: ${CACHE_BUDGET:-0}
       MTP: ${MTP:-1}
       MTP_DEPTH: ${MTP_DEPTH:-3}
       MTP_FLOOR: ${MTP_FLOOR:-0.65}
-      MTP_DRAFT_VOCAB: ${MTP_DRAFT_VOCAB:-49152}
+      MTP_DRAFT_VOCAB: ${MTP_DRAFT_VOCAB:-0}
       MTP_SAMPLE: ${MTP_SAMPLE:-1}
       REASONING_EFFORT: ${REASONING_EFFORT:-low}
     deploy:

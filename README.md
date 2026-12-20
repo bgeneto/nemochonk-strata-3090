@@ -1,9 +1,9 @@
 # NemoChonk Strata on RTX 3090
 
-This project serves Mistral NemoChonk Nano (95B-A7B) through Strata’s OpenAI-compatible API on a single RTX 3090 (SM86) with two interchangeable engine backends:
+This project serves Mistral NemoChonk Nano (95B-A7B) through Strata’s OpenAI-compatible API on a single RTX 3090 (SM86) with two interchangeable engine backends. **Defaults are tuned for a 128 GB RAM native Debian Linux server** (`ENGINE_BACKEND=ncx`, `NCX_RAM_GIB=32`, `HOST_MEMORY_LIMIT=64g`, `VRAM_RESERVE_MIB=256`, `CONTEXT_TOKENS=65536`, `ulimits.memlock: -1`):
 
-- **`ENGINE_BACKEND=ncx` (recommended for 24 GB VRAM + 32 GB WSL2):** [Strata 0.2.35 `ncx`](https://github.com/Niko1221/Strata/commit/1503ce9f3b2b175c7b1feb74c1f2dd5cf58656e2) reading `Compact.strata` (35.53 GiB) + `DMTP5.strata` (1.07 GiB) + `Vision.strata` (1.74 GiB), patched with our SM86 `Q4_H64`/`Q6_B32` hybrid trunk compression (`patches-ncx/0001`) and `[IMG]` placeholder expansion (`patches-ncx/0002`), 32K context, and elastic FP8 KV cache. Fits completely in 24 GB VRAM + 18 GiB pinned RAM (21.5 GiB container RSS / 28 GiB limit) with zero SSD paging.
-- **`ENGINE_BACKEND=sm86` (default in `.env.example`):** [alesha-pro/Strata `5876228`](https://github.com/alesha-pro/Strata/commit/5876228bdf55d9b6a699731255db049396f0d8ea) reading the official 63.3 GiB MXFP4 safetensors checkpoint + GGUF Pixtral projector, patched with `patches/` (`0001`–`0006`).
+- **`ENGINE_BACKEND=ncx` (default):** [Strata 0.2.35 `ncx`](https://github.com/Niko1221/Strata/commit/1503ce9f3b2b175c7b1feb74c1f2dd5cf58656e2) reading `Compact.strata` (35.53 GiB) + `DMTP5.strata` (1.07 GiB) + `Vision.strata` (1.74 GiB), patched with our SM86 `Q4_H64`/`Q6_B32` hybrid trunk compression (`patches-ncx/0001`) and `[IMG]` placeholder expansion (`patches-ncx/0002`), 64K elastic FP8 KV cache, and 100% of experts pinned in host RAM (`NCX_RAM_GIB=32`, zero SSD paging even on cold prompts).
+- **`ENGINE_BACKEND=sm86`:** [alesha-pro/Strata `5876228`](https://github.com/alesha-pro/Strata/commit/5876228bdf55d9b6a699731255db049396f0d8ea) reading the official 63.3 GiB MXFP4 safetensors checkpoint + GGUF Pixtral projector, patched with `patches/` (`0001`–`0006`). Defaults to `HOST_EXPERT_MODE=ram`, `FREEZE_CACHE=0`, `MTP_DRAFT_VOCAB=0`, and `VRAM_RESERVE_GIB=0.35` (use `HOST_MEMORY_LIMIT=88g`).
 
 The gateway and Pixtral encoder are pinned to [Strata 0.2.35](https://github.com/Niko1221/Strata/commit/1503ce9f3b2b175c7b1feb74c1f2dd5cf58656e2). Both `patches/` and `patches-ncx/` are applied in filename order during `docker compose build`. The model and vision shards mount read-only.
 
@@ -15,18 +15,19 @@ All patches preserve the original routed MXFP4 expert weights byte-for-byte whil
    - `DENSE_QUANT=hybrid` (alias `q4q6`, default): 4-bit block-64 Walsh–Hadamard (`Q4_H64`) on all 288 shared trunk projections (224 GDP + 64 shared/dense FFNs) plus 6-bit block-32 (`Q6_B32`) on the 262k LM head.
    - `q4all`: `Q4_H64` trunk + `Q4_H64` LM head (maximum VRAM savings).
    - `q4trunk`, `q4gdp`, `q6trunk`, `q6gdp`, `q6all` are also supported for controlled A/B comparisons.
-2. **Mapped Cold MXFP4 Experts** (`0002`):
-   - `HOST_EXPERT_MODE=mmap` (default) reads cold MXFP4 weights and scales directly from the official safetensors shards so Linux can reclaim page cache under WSL2 memory limits.
-   - Set `HOST_EXPERT_MODE=ram`, `FREEZE_CACHE=0`, and raise `HOST_MEMORY_LIMIT` (~56g) to enable the pinned host arena and live expert cache (`STAGE_MIN`, `CACHE_WARM`, `CACHE_BUDGET`).
+2. **Host-RAM or Mapped Cold MXFP4 Experts** (`0002`):
+   - `HOST_EXPERT_MODE=ram` with `FREEZE_CACHE=0` (default for 128 GB native Linux, use `HOST_MEMORY_LIMIT=88g`) keeps cold MXFP4 experts in pinned host RAM with live dynamic hot-expert promotion (`STAGE_MIN=2`, `STAGE_BATCH=4`, `CACHE_WARM=1`).
+   - On 32 GB WSL2, override with `HOST_EXPERT_MODE=mmap`, `FREEZE_CACHE=1`, `HOST_MEMORY_LIMIT=28g`, and `VRAM_RESERVE_GIB=0.75` so Linux can reclaim page cache under WSL2 memory limits.
 3. **Reduced-Vocabulary Q4 MTP Draft Head** (`0005`):
-   - `MTP_DRAFT_VOCAB=49152` (default) packs the first 49,152 rows of `output.weight` in `Q4_H64` (~85 MiB) for drafting. Because Tekken v15 orders control tokens, bytes, and BPE merges by rank, row indices map directly to token IDs with zero indirection table.
+   - `MTP_DRAFT_VOCAB=0` (default, full 262k draft head) slightly outperformed `49152` on RTX 3090 (`88.85` vs `86.48 tok/s`, +7.5% accept).
+   - `MTP_DRAFT_VOCAB=49152` packs the first 49,152 rows of `output.weight` in `Q4_H64` (~85 MiB) for drafting. Because Tekken v15 orders control tokens, bytes, and BPE merges by rank, row indices map directly to token IDs with zero indirection table.
    - Verification always scores the full 262,144-token `output.weight`, preserving 100% lossless target equivalence.
 4. **Non-Greedy Speculative Rejection Sampling** (`0005`):
    - `MTP_SAMPLE=1` (default) enables exact Leviathan et al. rejection sampling (`NcEngine::step_mtp_sample`) at `temperature > 0` with `top_p`, `min_p`, and `top_k` support, using the same zero-replay on-device GDP/KV rollback as greedy MTP.
 5. **Multi-Turn & Tool-Call Prefix KV+GDP Reuse** (`0006`):
    - `run_serve` tracks committed text-only token IDs and emits `RESUME <n>` (and `<reused>` in `DONE`) when a follow-up turn or tool-result round-trip extends the prior prompt prefix. `nc_engine.cu` keeps `mtp.pos` synchronized across resumed turns and 1-token steps.
 6. **Split-Fast SM86 Execution Defaults** (`docker/serve.py`, `compose.yaml`, `.env.example`):
-   - Enables `--cpu-q8`, `--tp-wy 1 --tp-mx-q8 0`, `--route-packet --split-early-cpu`, `--dense-quant hybrid`, `--mtp 1 --mtp-depth 3 --mtp-floor 0.65 --mtp-draft-vocab 49152 --mtp-sample 1`, `--ctx 8192`, `--chunk 256`, `--cpu-threads 16`, and `--vram-reserve-gb 0.75`.
+   - Enables `--cpu-q8`, `--tp-wy 1 --tp-mx-q8 0`, `--route-packet --split-early-cpu`, `--dense-quant hybrid`, `--mtp 1 --mtp-depth 3 --mtp-floor 0.65 --mtp-draft-vocab 0 --mtp-sample 1`, `--ctx 16384` (override in `.env`), `--chunk 256`, `--cpu-threads 16`, and `--vram-reserve-gb 0.35`.
    - Optional `EXPERT_PROFILE` loads a calibrated hot-expert profile generated by `scripts/profile-experts.sh`.
 
 ## Strata 0.2.35 `ncx` Backend (`Compact.strata` + SM86 Hybrid Trunk)
@@ -44,28 +45,58 @@ All patches preserve the original routed MXFP4 expert weights byte-for-byte whil
    - `NCX_CPU_EXPERTS=auto` (default) omits `--cpu-experts` so `ncx` runs its built-in PCIe H2D vs CPU expert auto-calibration.
    - Notes: `ncx` enforces `json_schema` / `json_object` through Strata 0.2.35's gateway (`structured.py`) rather than `pack/nemochonk_grammar_mask.cpp`. `DMTP5` (`--spec 1`) accelerates greedy decode; non-greedy sampling uses the fast `~70 tok/s` `hybrid` `Compact.strata` path.
 
-## Run the server on Debian WSL2 / Docker
+## Run the server (128 GB native Debian Linux defaults)
 
-### Option A: `ncx` + `Compact.strata` (recommended)
+### Option A: `ncx` + `Compact.strata` (default)
 
 ```sh
-bash scripts/stage-compact-strata.sh /mnt/t/nemochonk-compact-strata
-ENGINE_BACKEND=ncx MODEL_DIR=/mnt/t/nemochonk-compact-strata \
-  TRUNK_QUANT=hybrid CONTEXT_TOKENS=32768 NCX_RAM_GIB=18 \
-  NCX_CPU_EXPERTS=auto VISION_MODE=cpu HOST_MEMORY_LIMIT=28g \
-  docker compose up -d --build
+bash scripts/stage-compact-strata.sh /path/to/nemochonk-compact-strata
+cp .env.example .env
+# Set MODEL_DIR=/path/to/nemochonk-compact-strata in .env
+docker compose up -d --build
 docker compose logs -f server
 ```
+
+Common overrides:
+- **Higher quality (`Ultra.strata`, 47.2 GiB):** set `STRATA_PACK=NemoChonk-Nano-95B-A7B-Ultra.strata`, `NCX_RAM_GIB=44`, and `HOST_MEMORY_LIMIT=72g` in `.env` (pins all 42.2 GiB of Ultra experts in RAM).
+- **32 GB WSL2:** set `HOST_MEMORY_LIMIT=28g`, `NCX_RAM_GIB=18`, `VRAM_RESERVE_MIB=512`, and `CONTEXT_TOKENS=32768` in `.env`.
 
 ### Option B: `sm86` + Official MXFP4 Safetensors
 
 ```sh
-bash scripts/stage-model.sh /mnt/g/nemochonk-strata-3090-model
-cp .env.example .env
-# Set MODEL_DIR in .env to the checkpoint directory above.
-docker compose up -d --build
+bash scripts/stage-model.sh /path/to/NemoChonk-Nano-95B-A7B-Preview
+ENGINE_BACKEND=sm86 MODEL_DIR=/path/to/NemoChonk-Nano-95B-A7B-Preview \
+  HOST_MEMORY_LIMIT=88g CONTEXT_TOKENS=16384 \
+  docker compose up -d --build
 docker compose logs -f server
 ```
+
+## Important Native Debian Linux Host Tweaks
+
+1. **Unlimited `memlock` ulimit (required to pin 32–52 GiB via `cudaMallocHost`):**
+   - `compose.yaml` already sets `ulimits.memlock: { soft: -1, hard: -1 }` under `services.server`.
+   - If running `strata-nemochonk-ncx` directly on the host (outside Docker), allow unlimited locked memory in `/etc/security/limits.d/99-memlock.conf`:
+     ```text
+     * soft memlock unlimited
+     * hard memlock unlimited
+     ```
+     and verify with `ulimit -l` in a fresh login shell.
+2. **Headless GPU + Persistence Mode:**
+   - Keep X11/Wayland off the RTX 3090 so the full ~24.0 GiB VRAM goes to the expert pool.
+   - Enable persistence mode so clocks and driver context stay warm:
+     ```sh
+     sudo nvidia-smi -pm 1
+     # Or enable the daemon persistently:
+     sudo systemctl enable --now nvidia-persistenced
+     ```
+3. **PCIe Gen4 x16 + NUMA locality:**
+   - Verify link width and generation (cuts expert-miss H2D latency roughly in half vs Gen3 or x8):
+     ```sh
+     nvidia-smi -q -d PCIE | grep -E "Link Gen|Link Width"
+     ```
+   - On dual-socket / multi-NUMA servers, check the GPU's local NUMA node and CPU affinity with `nvidia-smi topo -m`, then uncomment `cpuset: "0-15"` in `compose.yaml` (matching the GPU's local node) or run with `numactl --cpunodebind=<N> --membind=<N>` so H2D DMA stays on local RAM channels.
+4. **Docker vs direct host execution:**
+   - On native Debian Linux, Docker with `--gpus` and `memlock=-1` adds negligible overhead compared to WSL2. If you prefer running `strata-nemochonk-ncx` directly on the host without Docker, pass the same flags generated in `docker/serve.py`.
 
 ```sh
 curl http://127.0.0.1:8096/v1/chat/completions \

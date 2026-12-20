@@ -18,8 +18,8 @@ def _env_bool(key: str, default: str) -> bool:
 
 
 def sm86_arguments():
-    host_mode = os.environ.get("HOST_EXPERT_MODE", "mmap").strip()
-    freeze = _env_bool("FREEZE_CACHE", "1")
+    host_mode = os.environ.get("HOST_EXPERT_MODE", "ram").strip()
+    freeze = _env_bool("FREEZE_CACHE", "0")
     mtp_enabled = _env_bool("MTP", "1")
 
     args = [
@@ -37,11 +37,11 @@ def sm86_arguments():
         args.extend(("--route-packet", "--split-early-cpu"))
 
     settings = (
-        ("--host-experts", "HOST_EXPERT_MODE", "mmap"),
+        ("--host-experts", "HOST_EXPERT_MODE", "ram"),
         ("--dense-quant", "DENSE_QUANT", "hybrid"),
-        ("--ctx", "CONTEXT_TOKENS", "8192"),
+        ("--ctx", "CONTEXT_TOKENS", "16384"),
         ("--chunk", "PREFILL_CHUNK", "256"),
-        ("--vram-reserve-gb", "VRAM_RESERVE_GIB", "0.75"),
+        ("--vram-reserve-gb", "VRAM_RESERVE_GIB", "0.35"),
         ("--cpu-threads", "CPU_THREADS", "16"),
     )
     for flag, key, default in settings:
@@ -73,7 +73,7 @@ def sm86_arguments():
         args.extend(("--mtp", "1"))
         args.extend(("--mtp-depth", os.environ.get("MTP_DEPTH", "3")))
         args.extend(("--mtp-floor", os.environ.get("MTP_FLOOR", "0.65")))
-        args.extend(("--mtp-draft-vocab", os.environ.get("MTP_DRAFT_VOCAB", "49152")))
+        args.extend(("--mtp-draft-vocab", os.environ.get("MTP_DRAFT_VOCAB", "0")))
         args.extend(("--mtp-sample", "1" if _env_bool("MTP_SAMPLE", "1") else "0"))
     else:
         args.extend(("--mtp", "0"))
@@ -97,13 +97,13 @@ def _resolve_model_file(env_key: str, default_name: str, required: bool = False)
 
 def ncx_arguments():
     pack = _resolve_model_file("STRATA_PACK", "NemoChonk-Nano-95B-A7B-Compact.strata", required=True)
-    ram_gib = os.environ.get("NCX_RAM_GIB", "18").strip()
+    ram_gib = os.environ.get("NCX_RAM_GIB", "32").strip()
     args = [
         "--model", pack,
         "--trunk-quant", os.environ.get("TRUNK_QUANT", "hybrid").strip(),
-        "--ctx", os.environ.get("CONTEXT_TOKENS", "32768").strip(),
+        "--ctx", os.environ.get("CONTEXT_TOKENS", "65536").strip(),
         "--ram-gib", ram_gib,
-        "--vram-reserve-mib", os.environ.get("VRAM_RESERVE_MIB", "512").strip(),
+        "--vram-reserve-mib", os.environ.get("VRAM_RESERVE_MIB", "256").strip(),
         "--prefix-cache", "1" if _env_bool("PREFIX_CACHE", "1") else "0",
         "--spec", "1" if _env_bool("NCX_SPEC", "1") else "0",
     ]
@@ -116,7 +116,7 @@ def ncx_arguments():
 
 
 def main():
-    backend = os.environ.get("ENGINE_BACKEND", "sm86").strip().lower()
+    backend = os.environ.get("ENGINE_BACKEND", "ncx").strip().lower()
     extra_config = {}
     if backend == "ncx":
         engine = NCX_ENGINE
@@ -127,7 +127,7 @@ def main():
         if sys.argv[1:]:
             raise SystemExit("Unexpected arguments for ncx backend. Use run/s5check/spec2.")
         os.environ.setdefault("NCX_ELASTIC_KV", "1")
-        ram_gib = os.environ.get("NCX_RAM_GIB", "18").strip()
+        ram_gib = os.environ.get("NCX_RAM_GIB", "32").strip()
         extra_config["user_args"] = ["--ram-gib", ram_gib]
         if dmtp := _resolve_model_file("DMTP5_FILE", "NemoChonk-Nano-95B-A7B-DMTP5.strata"):
             extra_config["nemochonk_dmtp5"] = dmtp
