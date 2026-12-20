@@ -18,8 +18,8 @@
 | **3** | `#3` `Q8_0` DSA KV cache (default `NCX_KV_TYPE=q8_0`) | `0006` | **KEEP** | `kvtest` 8/8 (`cos=0.999979–0.999981`); **`1,280→800 B/tok/layer` (−37.5%)**; **`+116` hot slots @64K** (`6,314→6,430`, `~+464` @262K / `+1.05 GiB`); `16K` needle PASS; `S1` 10/10; 0% engine regression (`B1` `164.1` vs `163.9`, `mtp 63/63`) | `1ab3f37` |
 | **4A** | `#4A` `BF16` GDP `ssm_hist` (verify rollback snapshots) | `0007` | **KEEP** | `gdptest_4a` PASS (1,000 steps + random rollback, `max_relL2=3.66e-3`); **`−96 MiB`**, **`+47` hot slots @64K** (`6,430→6,477`); `S1` 10/10; **all 5 A/B cases faster**: `B1` `+11.0%`, `B2a` `+5.6%`, `B2b` `+5.4%`, `B3_g` `+3.2%`, `B3_s` `+3.8%` | `11efc5c` |
 | **4B** | `#4B` `BF16` live `g.ssm` | — | **DROP** | Roofline ceiling only `12 MiB / 936 GB/s = 12.8 µs/tok` (`0.16%` of 8 ms step, `~5` slots) — `12×` below `+2%` gate, plus long-ctx drift risk across `nc_gdp_t1_fused` / `nc_gdp_wy` | `11efc5c` |
-| **5** | `#5` Dynamic verify window `HIST_SLOTS 8→16` (`consec_sat≥2`) | `0008` | **IN PROGRESS** | `wintest` **7/7 PASS**; `64K` boot PASS (`6,430` slots — zero net VRAM delta vs W3 since `16×BF16 == 8×FP32`); `S1` **10/10 PASS**; warm A/B (`NCX_SPEC_MAX_T=8` vs `16`) running | *pending* |
-| **6** | `Bonus` Quantized `DMTP5` 32K draft head (`Q4_H64` vs `Q6_B32`) | `0009` | **PENDING** | Next after Wave 5 | *pending* |
+| **5** | `#5` Dynamic verify window `HIST_SLOTS 8→16` (`consec_sat≥2`) | `dropped/0008` | **DROP** | Fixed `logit_rows=HIST_SLOTS` & `M<=16` in `run_lowbit`; `wintest` 7/7 & `S1` 10/10 passed, but `B3_g −7.7%`, `B3_j −5.3%`, `B3_s +6.6%` HTTP (`+8.6%` eng) < `+15%` gate and costs `−47` slots (`−96 MiB`). Archived to `dropped/`. | `6560300` |
+| **6** | `Bonus` Quantized `DMTP5` 32K draft head (`Q4_H64` vs `Q6_B32`) | `0009` | **KEEP (`q4`)** | `dmtpbench` PASS: `Q4_H64` **`M=1` `72.8 µs` (`3.14×`)**, `M=4` `132.8 µs` (`1.74×`), **`54 MiB` (`−138 MiB`)**; **`+66` hot slots @64K** (`6,477→6,543`); `mtp 63/63` (100% accept!); `B2a` **`165.6→168.6` eng**, `B2b` **`165.2→168.0` eng**, `B3_g` **`+12.5%` eng**; `S1` 10/10 PASS. | *Wave 6* |
 
 ---
 
@@ -30,7 +30,8 @@
 | **Wave 2** (`bf16` KV, `fp32` `ssm_hist`, `HIST_SLOTS=8`) | `0.86` (`0.65` actual) | `6,314` (`6,442/14,336`) | — |
 | **Wave 3** (`q8_0` KV, `fp32` `ssm_hist`, `HIST_SLOTS=8`) | `0.63` (`0.42` actual) | `6,430` (`6,558/14,336`) | **`+116` slots** (`~+464` @262K) |
 | **Wave 4A** (`q8_0` KV, `bf16` `ssm_hist`, `HIST_SLOTS=8`) | `0.54` (`0.42` actual) | **`6,477` (`6,605/14,336`)** | **`+163` slots** (`−96 MiB` vs W3) |
-| **Wave 5** (`q8_0` KV, `bf16` `ssm_hist`, `HIST_SLOTS=16`) | `0.65` (`0.42` actual) | `6,430` (`6,558/14,336`) | **`+116` slots** (doubles window `8→16` at zero net VRAM cost vs W2/W3) |
+| **Wave 5** (`q8_0` KV, `bf16` `ssm_hist`, `HIST_SLOTS=16` — *dropped*) | `0.65` (`0.42` actual) | `6,430` (`6,558/14,336`) | `+116` slots *(gave back W4A's +47)* |
+| **Wave 6 (Final, `q4` DMTP5 head, `HIST_SLOTS=8`)** | **`0.54` (`0.42` actual)** | **`6,543` (`6,671/14,336`)** | **`+229` slots (`~+577` @262K!)** |
 
 ---
 
@@ -41,4 +42,4 @@
 3. **GPU sort-free sampler (`0005`):** Eliminated `1.05 MiB/row` D2H + CPU `partial_sort(262144)` (`7.14×` at `M=1`, `32.41×` at `M=6`, host `sample` time → `0.00 ms`).
 4. **Flag collision caught (`0006`):** Upstream already used `--kv` for `--info --kv`. Added `--kv-type` (and guarded `--kv` outside `info` mode).
 5. **Env-vs-CLI precedence (`0007`+):** Moved `getenv("NCX_GDP_HIST_BF16")` and `getenv("NCX_SPEC_MAX_T")` before CLI parsing so explicit CLI flags override container env vars.
-6. **What remains:** Finish Wave 5 warm A/B (`task-1304`) → execute Wave 6 (`Bonus: DMTP5 32K head Q4_H64 vs Q6_B32`) → final summary tables in `plan.md`, `progress.md`, and `README.md` + clean build check + `S1` 10/10.
+6. **Status:** **COMPLETE (`Status: done`).** All Waves `0 → 6` executed sequentially with explicit KEEP/DROP decisions. Final kept patch stack: `patches-ncx/0001..0007` + `0009`. Re-verify full zero-paging `B1–B4` at `262K` on the 128 GB native Debian Linux server.

@@ -43,10 +43,27 @@ All patches preserve the original routed MXFP4 expert weights byte-for-byte whil
 3. **Auto `DMTP5` VRAM Reservation & `NCX_ELASTIC_KV=0` Fix** (`patches-ncx/0003-ncx-auto-dmtp-vram-plan.patch`):
    - Scales `e.mtp_gib_plan` automatically with `--ctx` and `--tmax` (`1.55 + dmtp_kv_gib + dmtp_tmax_gib`) so `VRAM_RESERVE_MIB=256` works cleanly at `64K`, `128K`, `262K`, and beyond without guessing reserve sizes.
    - Fixes `NCX_ELASTIC_KV` parsing so `NCX_ELASTIC_KV=0` disables elastic KV even when calling `strata-nemochonk-ncx` directly.
-4. **Gateway Memory Pinning, Engine Logs & Auto Calibration** (`docker/serve.py`, `compose.yaml`, `.env.example`):
+4. **Lossless Non-Greedy Speculative Rejection Sampling** (`patches-ncx/0004-ncx-nongreedy-spec-sampling.patch`, default `NCX_SPEC_SAMPLE=1`, `NCX_SPEC_MTP=1`):
+   - Extends `DMTP5` + `LOOK` + `PRED` speculative decoding to `temperature > 0` via exact Leviathan et al. rejection sampling (keeping `temp=0` greedy 100% token-identical with separate `Spec2` calibration instances).
+   - Warm-hit (`hit=0.991`) RTX 3090 speedup: `B2b (t=0.6, top_p=0.95, top_k=20)` **`66.37 → 97.68 tok/s` (+47.2% HTTP)** / **`67.6 → 194.8 tok/s` (+188% engine)**; `B2a (t=1.0, min_p=0.005)` **`69.9 → 118.6 tok/s` (+69.7% engine)**. `spectest` 10/10 PASS (`TV ≤ 0.01202`, `χ² p ≥ 0.1853`).
+5. **Sort-Free On-Device CUDA Sampler** (`patches-ncx/0005-ncx-gpu-sortfree-sampler.patch`, default `NCX_GPU_SAMPLE=1`):
+   - 512-thread CTA/row sampler using vectorized `float4` loads, `min_p` threshold fast path, 4-round 256-bin order-preserving radix threshold search for `top_k`, shared-memory bitonic sort, double-precision softmax, and clean overflow/NaN fallback (`sampletest --bench` 10/10 PASS, `max_dp ≤ 2.6e-8`).
+   - Cuts sampling latency **`7.14×` at `M=1` (`503.6 → 70.6 µs/row`)** and **`32.41×` at `M=6` (`448.9 → 13.9 µs/row`)**; host `sample` time drops to **`0.00 ms/cycle`** (`B2b` **`56.31 → 94.24 tok/s`**, `+67.4%` HTTP).
+6. **Quantized `Q8_0` DSA KV Cache** (`patches-ncx/0006-ncx-q8-kv-cache.patch`, default `NCX_KV_TYPE=q8_0`):
+   - Stores the 8 trunk + 1 DMTP5 DSA layers' K/V caches in `Q8_0` (keeping `ikc` BF16): **`1,280 → 800 B/tok/layer` (−37.5%)**, freeing **`+116` hot expert slots @64K** (`~+464` slots / `+1.05 GiB` @262K). `kvtest` 8/8 PASS (`cos=0.999979–0.999981`), `16K` needle PASS, 0% engine regression.
+7. **`BF16` GDP Speculative Rollback History** (`patches-ncx/0007-ncx-bf16-gdp-state.patch`, default `NCX_GDP_HIST_BF16=1`):
+   - Halves `g.ssm_hist` (`192 → 96 MiB`, **`+47` hot slots @64K**) with on-the-fly `BF16 → FP32` unpack in `k_rollback_copy` while keeping live `g.ssm` and recurrence math in `FP32`. `gdptest` PASS (`max_relL2=3.66e-3` across 1,000 steps + random rollbacks).
+8. **Quantized `DMTP5` 32K Draft Head** (`patches-ncx/0009-ncx-quant-dmtp-head.patch`, default `NCX_DMTP_HEAD_QUANT=q4`, reversible to `q6`/`bf16`):
+   - Reuses SM86 low-bit kernels from `0001` on the 32K draft head (leaving the target `262K` `Q6_B32` verifier untouched). `Q4_H64` shrinks **`192 → 54 MiB` (−138 MiB, `+66` hot slots @64K)** and speeds up `M=1` GEMV **`3.14×` (`228.8 → 72.8 µs`)** (`M=4`: `1.74×`) with **100% `63/63` MTP acceptance** (`B2a`/`B2b` `+1.7–1.8%` engine, `B3_greedy` `+12.5%` engine).
+9. **Gateway Memory Pinning, Engine Logs & Auto Calibration** (`docker/serve.py`, `compose.yaml`, `.env.example`):
    - Passes `"user_args": ["--ram-gib", NCX_RAM_GIB]` and `"nemochonk_vision_ram_gib": 3.5` (for `VISION_MODE=cpu`) so `nemochonk_kind.memory_args()` preserves the configured pinned-RAM limit instead of overriding it to `container_ram - 2 GiB` and triggering cgroup OOM SIGKILL.
    - `NCX_CPU_EXPERTS=auto` (default) omits `--cpu-experts` so `ncx` runs its built-in PCIe H2D vs CPU expert auto-calibration.
-   - Notes: `ncx` enforces `json_schema` / `json_object` through Strata 0.2.35's gateway (`structured.py`) rather than `pack/nemochonk_grammar_mask.cpp`. `DMTP5` (`--spec 1`) accelerates greedy decode; non-greedy sampling uses the fast `~70 tok/s` `hybrid` `Compact.strata` path.
+   - Note: `ncx` enforces `json_schema` / `json_object` through Strata 0.2.35's gateway (`structured.py`).
+
+### Measured and Not Adopted (see `docs/plans/2026-12-20-ncx-ornith3090-optimizations/`)
+
+- **Wave 4B — `BF16` live `g.ssm` (`DROP`):** Total live `g.ssm` is only `24 MiB` (`12 MiB` saved = ~5 slots), giving a `0.16%` theoretical roofline ceiling (`12.8 µs/tok`) — `12×` below the `+2%` gate — with long-context drift risk across `nc_gdp_t1_fused` / `nc_gdp_wy`.
+- **Wave 5 — Dynamic verify window `HIST_SLOTS 8 → 16` (`DROP`, archived in `dropped/0008-ncx-dynamic-verify-window-16.patch`):** `wintest` 7/7 and `S1` 10/10 passed after fixing `logit_rows = HIST_SLOTS` and `M ≤ 16` in `run_lowbit`, but measured `B3_greedy −7.7%`, `B3_json −5.3%`, and `B3_sampled +6.6%` HTTP (`< +15%` gate) while giving back `96 MiB` (`47` hot slots). Safe to re-test on 128 GB native Linux with 100% RAM-pinned experts.
 
 ## Run the server (128 GB native Debian Linux defaults)
 

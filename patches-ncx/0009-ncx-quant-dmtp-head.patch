@@ -1,0 +1,242 @@
+diff --git a/engine/src/nemochonk/ncx/ncx_dmtp.inc b/engine/src/nemochonk/ncx/ncx_dmtp.inc
+index af75573..2f525a2 100644
+--- a/engine/src/nemochonk/ncx/ncx_dmtp.inc
++++ b/engine/src/nemochonk/ncx/ncx_dmtp.inc
+@@ -108,9 +108,36 @@ bool Engine::load_dmtp(const std::string& path) {
+         if (!pack.pread_all(hb.data(), os, bs)) return false;
+         ensure_stage((size_t)bs);
+         CK(cudaMemcpy(d_stage, hb.data(), (size_t)bs, cudaMemcpyHostToDevice));
+-        m.head = dalloc<bf16>((size_t)32768 * H, &bytes_trunk);
+-        ncx::launch_decode_bf16(ncx::C_MXFP4, d_stage, 32768, H, false, d_e8p, m.head, st);
+-        CK(cudaStreamSynchronize(st));
++        m.head_q = QLin{};
++        m.head_q.N = 32768;
++        m.head_q.K = H;
++        if (g_dmtp_head_quant == "q4" || g_dmtp_head_quant == "q6") {
++            const int lbits = (g_dmtp_head_quant == "q4") ? 4 : 6;
++            const size_t n = (size_t)32768 * (size_t)H;
++            bf16* tmp_bf = nullptr;
++            CK(cudaMalloc(&tmp_bf, n * 2));
++            ncx::launch_decode_bf16(ncx::C_MXFP4, d_stage, 32768, H, false, d_e8p, tmp_bf, st);
++            const size_t qbytes = n * (size_t)lbits / 8;
++            m.head_q.low_bits = lbits;
++            m.head_q.q = dalloc<int8_t>(qbytes, &bytes_trunk);
++            m.head_q.low_sc = dalloc<__half>(n / 32, &bytes_trunk);
++            if (!d_low_act) d_low_act = dalloc<int8_t>(4 * 12288 * 9 / 8, &bytes_trunk);
++            if (lbits == 4)
++                sm86::nc_dense_pack_sm86(tmp_bf, sm86::Q4_H64::from(m.head_q.q, m.head_q.low_sc, n), (int)n, st);
++            else
++                sm86::nc_dense_pack_sm86(tmp_bf, sm86::Q6_B32::from(m.head_q.q, m.head_q.low_sc, n), (int)n, st);
++            CK(cudaStreamSynchronize(st));
++            CK(cudaFree(tmp_bf));
++            m.head = nullptr;
++            std::fprintf(stderr, "[ncx] DMTP-5 32K head quantized: %s (%.1f MiB, saved %.1f MiB vs BF16)\n",
++                         g_dmtp_head_quant.c_str(), (qbytes + (n / 32) * 2) / 1048576.0,
++                         (n * 2 - qbytes - (n / 32) * 2) / 1048576.0);
++        } else {
++            m.head = dalloc<bf16>((size_t)32768 * H, &bytes_trunk);
++            ncx::launch_decode_bf16(ncx::C_MXFP4, d_stage, 32768, H, false, d_e8p, m.head, st);
++            m.head_q.bf = m.head;
++            CK(cudaStreamSynchronize(st));
++        }
+         if (d_stage) { CK(cudaFree(d_stage)); d_stage = nullptr; stage_cap = 0; }
+     }
+     m.pack.release_sec1();
+@@ -239,7 +266,7 @@ int Engine::spec_generate(const std::vector<int>& prompt, int max_new, std::vect
+         const double tc0 = now_s();
+         // ---- Pass 1 ----
+         mtp_forward(&y_cur, m.h_prev, 1, nullptr, true);
+-        nc_bf16_linear_f32(cb, m.out, m.head, m.d_lg, 1, 32768, H, st);
++        qlin_f32(m.head_q, m.out, 1, m.d_lg);
+         ncx::launch_top8_softmax(m.d_lg, 1, 32768, m.d_tp, m.d_tv, m.d_pm, st);
+         CK(cudaMemcpyAsync(m.h_tp, m.d_tp, 8 * 4, cudaMemcpyDeviceToHost, st));
+         CK(cudaMemcpyAsync(m.h_pm, m.d_pm, 4, cudaMemcpyDeviceToHost, st));
+@@ -262,7 +289,7 @@ int Engine::spec_generate(const std::vector<int>& prompt, int max_new, std::vect
+             nc_add_bf16(m.delta, m.slot_pos, m.slot_off, 4 * H, st);
+             for (int s = 0; s < 4; ++s) CK(cudaMemcpyAsync(m.hid4 + (size_t)s * H, m.h_prev, (size_t)H * 2, cudaMemcpyDeviceToDevice, st));
+             mtp_forward(d0x4, m.hid4, 4, m.slot_off, false);
+-            nc_bf16_linear_f32(cb, m.out, m.head, m.d_lg, 4, 32768, H, st);
++            qlin_f32(m.head_q, m.out, 4, m.d_lg);
+             ncx::launch_top8_softmax(m.d_lg, 4, 32768, m.d_tp, m.d_tv, m.d_pm, st);
+             CK(cudaMemcpyAsync(m.h_tp, m.d_tp, 32 * 4, cudaMemcpyDeviceToHost, st));
+             CK(cudaMemcpyAsync(m.h_tv, m.d_tv, 32 * 4, cudaMemcpyDeviceToHost, st));
+diff --git a/engine/src/nemochonk/ncx/ncx_main.cu b/engine/src/nemochonk/ncx/ncx_main.cu
+index 90339b5..541c026 100644
+--- a/engine/src/nemochonk/ncx/ncx_main.cu
++++ b/engine/src/nemochonk/ncx/ncx_main.cu
+@@ -23,6 +23,7 @@
+ #include "nc_dense_lowbit_sm86.cuh"
+ 
+ static int g_gdp_hist_bf16 = 1;  // Wave 4A: --gdp-hist-bf16 0|1 / NCX_GDP_HIST_BF16
++static std::string g_dmtp_head_quant = "bf16";  // Wave 6: --dmtp-head-quant bf16|q6|q4 / NCX_DMTP_HEAD_QUANT
+ 
+ #include <algorithm>
+ #include <atomic>
+@@ -985,7 +986,8 @@ struct Engine {
+         bf16 *slot_pos = nullptr, *lora_A = nullptr, *lora_B = nullptr, *w_tree = nullptr;
+         std::vector<float> conf_w;
+         float conf_b = 0.f;
+-        bf16* head = nullptr;  // [32768, 3072] bf16 (decoded MXFP4 draft head)
++        bf16* head = nullptr;  // [32768, 3072] bf16 (when bf16 mode)
++        QLin head_q;           // Wave 6: quantized Q4_H64 / Q6_B32 or BF16 wrapper for 32K draft head
+         std::vector<int32_t> ids32k;
+         int mpos = 0;
+         bf16 *pe = nullptr, *ph = nullptr, *pair = nullptr, *u0 = nullptr, *u1 = nullptr, *out = nullptr, *h_prev = nullptr, *hid4 = nullptr,
+@@ -2836,6 +2838,79 @@ static int cmd_gdptest() {
+     return ok ? 0 : 1;
+ }
+ 
++static int cmd_dmtpbench() {
++    const int N = 32768, K = H;
++    const size_t n = (size_t)N * (size_t)K;
++    std::mt19937_64 rng(777777ULL);
++    std::normal_distribution<float> nd(0.0f, 0.08f);
++    std::vector<uint16_t> hw(n), hx((size_t)4 * K);
++    for (auto& v : hw) v = __bfloat16_as_ushort(__float2bfloat16(nd(rng)));
++    for (auto& v : hx) v = __bfloat16_as_ushort(__float2bfloat16(nd(rng) * 3.0f));
++
++    bf16 *d_w = nullptr, *d_x = nullptr;
++    float *d_ref = nullptr, *d_out = nullptr;
++    int8_t *d_q6 = nullptr, *d_q4 = nullptr, *d_act = nullptr;
++    __half *d_sc6 = nullptr, *d_sc4 = nullptr;
++    cublasHandle_t cb = nullptr;
++    if (cublasCreate(&cb) != CUBLAS_STATUS_SUCCESS) { std::fprintf(stderr, "cublasCreate failed\n"); return 1; }
++    CK(cudaMalloc(&d_w, n * 2));
++    CK(cudaMalloc(&d_x, (size_t)4 * K * 2));
++    CK(cudaMalloc(&d_ref, (size_t)4 * N * 4));
++    CK(cudaMalloc(&d_out, (size_t)4 * N * 4));
++    CK(cudaMalloc(&d_q6, n * 6 / 8));
++    CK(cudaMalloc(&d_sc6, (n / 32) * 2));
++    CK(cudaMalloc(&d_q4, n * 4 / 8));
++    CK(cudaMalloc(&d_sc4, (n / 32) * 2));
++    CK(cudaMalloc(&d_act, (size_t)4 * 12288 * 9 / 8));
++    CK(cudaMemcpy(d_w, hw.data(), n * 2, cudaMemcpyHostToDevice));
++    CK(cudaMemcpy(d_x, hx.data(), (size_t)4 * K * 2, cudaMemcpyHostToDevice));
++
++    auto w6 = sm86::Q6_B32::from(d_q6, d_sc6, n);
++    auto w4 = sm86::Q4_H64::from(d_q4, d_sc4, n);
++    sm86::nc_dense_pack_sm86(d_w, w6, (int)n, 0);
++    sm86::nc_dense_pack_sm86(d_w, w4, (int)n, 0);
++    CK(cudaDeviceSynchronize());
++
++    cudaEvent_t ea, eb;
++    CK(cudaEventCreate(&ea));
++    CK(cudaEventCreate(&eb));
++    std::vector<float> href((size_t)4 * N), hgot((size_t)4 * N);
++    auto bench_fn = [&](auto fn, int warmup, int iters) -> double {
++        for (int i = 0; i < warmup; ++i) fn();
++        CK(cudaDeviceSynchronize());
++        CK(cudaEventRecord(ea, 0));
++        for (int i = 0; i < iters; ++i) fn();
++        CK(cudaEventRecord(eb, 0));
++        CK(cudaEventSynchronize(eb));
++        float ms = 0.0f;
++        CK(cudaEventElapsedTime(&ms, ea, eb));
++        return (double)ms * 1000.0 / (double)iters;
++    };
++    auto max_err = [&](int M) -> double {
++        CK(cudaMemcpy(href.data(), d_ref, (size_t)M * N * 4, cudaMemcpyDeviceToHost));
++        CK(cudaMemcpy(hgot.data(), d_out, (size_t)M * N * 4, cudaMemcpyDeviceToHost));
++        double me = 0.0;
++        for (size_t i = 0; i < (size_t)M * N; ++i) me = std::max(me, std::abs((double)href[i] - (double)hgot[i]));
++        return me;
++    };
++
++    for (int M : {1, 4}) {
++        double us_bf = bench_fn([&]() { nc_bf16_linear_f32(cb, d_x, d_w, d_ref, M, N, K, 0); }, 20, 150);
++        double us_q6 = bench_fn([&]() { sm86::nc_dense_lowbit_sm86<6>(d_x, w6, d_act, d_out, N, K, M, 0); }, 20, 150);
++        double err_q6 = max_err(M);
++        double us_q4 = bench_fn([&]() { sm86::nc_dense_lowbit_sm86<4>(d_x, w4, d_act, d_out, N, K, M, 0); }, 20, 150);
++        double err_q4 = max_err(M);
++        std::printf("dmtpbench M=%d N=%d K=%d | BF16: %6.1f us (192 MiB) | Q6_B32: %6.1f us (%.2fx, 78 MiB, err=%.4f) | Q4_H64: %6.1f us (%.2fx, 54 MiB, err=%.4f)\n",
++                    M, N, K, us_bf, us_q6, us_bf / us_q6, err_q6, us_q4, us_bf / us_q4, err_q4);
++    }
++    cudaEventDestroy(ea); cudaEventDestroy(eb);
++    cudaFree(d_w); cudaFree(d_x); cudaFree(d_ref); cudaFree(d_out);
++    cudaFree(d_q6); cudaFree(d_sc6); cudaFree(d_q4); cudaFree(d_sc4); cudaFree(d_act);
++    cublasDestroy(cb);
++    std::printf("PASS dmtpbench\n");
++    return 0;
++}
++
+ int main(int argc, char** argv) {
+     if (argc < 2) { std::fprintf(stderr, "usage: ncx s5check|run|golden|dumptaps --model PACK ...\n"); return 1; }
+     {   // host wake-up policy of the per-layer router sync (NCX_SCHED=auto|spin|yield|block; spin measured no faster on the 3090 box)
+@@ -2874,6 +2949,7 @@ int main(int argc, char** argv) {
+     }
+     if (cmd == "kvtest") return cmd_kvtest();  // Wave 3: BF16 vs Q8_0 DSA KV cache test (no model)
+     if (cmd == "gdptest") return cmd_gdptest();  // Wave 4A: BF16 ssm_hist rollback test (no model)
++    if (cmd == "dmtpbench") return cmd_dmtpbench();  // Wave 6: DMTP5 32K draft head GEMV microbench (no model)
+     if (cmd == "gbench") return ncx::gemv_bench_main();  // trunk GEMV microbench (no model)
+ #if defined(STRATA_USE_HIP)
+     if (cmd == "vmmtest") return ncx_vmmtest();  // elastic KV buffers: independence + kernel write / read-back
+@@ -2887,6 +2963,7 @@ int main(int argc, char** argv) {
+     int peer_dev_arg = -1;
+     bool peer_staged_arg = false;
+     if (const char* v = std::getenv("NCX_GDP_HIST_BF16")) g_gdp_hist_bf16 = std::atoi(v) != 0 ? 1 : 0;
++    if (const char* v = std::getenv("NCX_DMTP_HEAD_QUANT")) if (v[0]) g_dmtp_head_quant = v;
+     for (int i = arg_start; i < argc; ++i) {
+         std::string a = argv[i];
+         auto nx = [&]() { return std::string(i + 1 < argc ? argv[++i] : ""); };
+@@ -2923,6 +3000,7 @@ int main(int argc, char** argv) {
+         else if (a == "--spec-sample") g_spec_sample = std::atoi(nx().c_str()) != 0 ? 1 : 0;
+         else if (a == "--gpu-sample") g_gpu_sample = std::atoi(nx().c_str()) != 0 ? 1 : 0;
+         else if (a == "--gdp-hist-bf16") g_gdp_hist_bf16 = std::atoi(nx().c_str()) != 0 ? 1 : 0;
++        else if (a == "--dmtp-head-quant") g_dmtp_head_quant = nx();
+         else if (a == "--no-mtp") no_mtp_arg = true;
+         else if (a == "--no-look") no_look_arg = true;
+         else if (a == "--no-pred") no_pred_arg = true;
+@@ -2998,7 +3076,11 @@ int main(int argc, char** argv) {
+     }
+     if (const char* v = std::getenv("NCX_SPEC_SAMPLE")) g_spec_sample = std::atoi(v) != 0 ? 1 : 0;
+     if (const char* v = std::getenv("NCX_GPU_SAMPLE")) g_gpu_sample = std::atoi(v) != 0 ? 1 : 0;
+-    std::fprintf(stderr, "[ncx] gdp_hist=%s\n", g_gdp_hist_bf16 ? "bf16" : "fp32");
++    if (g_dmtp_head_quant != "bf16" && g_dmtp_head_quant != "q6" && g_dmtp_head_quant != "q4") {
++        std::fprintf(stderr, "ncx: unknown --dmtp-head-quant '%s' (expected bf16, q6, or q4)\n", g_dmtp_head_quant.c_str());
++        return 1;
++    }
++    std::fprintf(stderr, "[ncx] gdp_hist=%s dmtp_head=%s\n", g_gdp_hist_bf16 ? "bf16" : "fp32", g_dmtp_head_quant.c_str());
+     if (kv_arg == "bf16" || kv_arg == "BF16") e.kv_type = NcKvType::BF16;
+     else if (kv_arg == "q8_0" || kv_arg == "Q8_0" || kv_arg == "q8") e.kv_type = NcKvType::Q8_0;
+     else { std::fprintf(stderr, "ncx: unknown --kv '%s' (expected bf16 or q8_0)\n", kv_arg.c_str()); return 1; }
+@@ -3008,7 +3090,8 @@ int main(int argc, char** argv) {
+         const double dmtp_kv_gib = (double)ctx * (double)(e.kv_row_bytes() * 2 + (size_t)IDX_HD * 2) / 1073741824.0;
+         const double dmtp_tmax_gib = (double)tmax * 7.0 * (double)H * 2.0 / 1073741824.0;
+         const double hist_save_gib = g_gdp_hist_bf16 ? (32.0 * (double)HIST_SLOTS * (double)GDP_HEADS * (double)GDP_V * (double)GDP_QK * 2.0 / 1073741824.0) : 0.0;
+-        e.mtp_gib_plan = 1.55 + dmtp_kv_gib + dmtp_tmax_gib - hist_save_gib;
++        const double dmtp_head_save_gib = (g_dmtp_head_quant == "q4") ? (138.0 / 1024.0) : ((g_dmtp_head_quant == "q6") ? (114.0 / 1024.0) : 0.0);
++        e.mtp_gib_plan = 1.55 + dmtp_kv_gib + dmtp_tmax_gib - hist_save_gib - dmtp_head_save_gib;
+     }
+     if (!e.load(model, ctx, tmax)) return 1;
+     if (!dmtp_path.empty() && !e.load_dmtp(dmtp_path)) return 1;
+diff --git a/engine/src/nemochonk/ncx/ncx_spec2.inc b/engine/src/nemochonk/ncx/ncx_spec2.inc
+index e3a48f0..83840d5 100644
+--- a/engine/src/nemochonk/ncx/ncx_spec2.inc
++++ b/engine/src/nemochonk/ncx/ncx_spec2.inc
+@@ -503,7 +503,7 @@ static void mtp_chain(Engine& e, int y_cur, int rem, std::vector<int>& chain, fl
+     if (q_out) q_out->clear();
+     const bool sampled = (scfg && scfg->rng && scfg->temp > 0.f);
+     e.mtp_forward(&y_cur, m.h_prev, 1, nullptr, true);
+-    nc_bf16_linear_f32(e.cb, m.out, m.head, m.d_lg, 1, 32768, H, e.st);
++    e.qlin_f32(m.head_q, m.out, 1, m.d_lg);
+     if (sampled) {
+         static std::vector<float> lg_host;
+         static std::vector<NcxSampleRow> srows;
+@@ -542,7 +542,7 @@ static void mtp_chain(Engine& e, int y_cur, int rem, std::vector<int>& chain, fl
+         nc_add_bf16(m.delta, m.slot_pos, m.slot_off, 4 * H, e.st);
+         for (int s = 0; s < 4; ++s) CK(cudaMemcpyAsync(m.hid4 + (size_t)s * H, m.h_prev, (size_t)H * 2, cudaMemcpyDeviceToDevice, e.st));
+         e.mtp_forward(d0x4, m.hid4, 4, m.slot_off, false);
+-        nc_bf16_linear_f32(e.cb, m.out, m.head, m.d_lg, 4, 32768, H, e.st);
++        e.qlin_f32(m.head_q, m.out, 4, m.d_lg);
+         const bool gpu_ok4 = g_gpu_sample && ncx_gpu_sample_rows_sync(
+             m.d_lg, 4, 32768, scfg->temp, scfg->top_p, scfg->min_p, scfg->top_k, false, (*scfg->rng)(), srows, e.st);
+         if (!gpu_ok4) {
+@@ -589,7 +589,7 @@ static void mtp_chain(Engine& e, int y_cur, int rem, std::vector<int>& chain, fl
+     nc_add_bf16(m.delta, m.slot_pos, m.slot_off, 4 * H, e.st);
+     for (int s = 0; s < 4; ++s) CK(cudaMemcpyAsync(m.hid4 + (size_t)s * H, m.h_prev, (size_t)H * 2, cudaMemcpyDeviceToDevice, e.st));
+     e.mtp_forward(d0x4, m.hid4, 4, m.slot_off, false);
+-    nc_bf16_linear_f32(e.cb, m.out, m.head, m.d_lg, 4, 32768, H, e.st);
++    e.qlin_f32(m.head_q, m.out, 4, m.d_lg);
+     ncx::launch_top8_softmax(m.d_lg, 4, 32768, m.d_tp, m.d_tv, m.d_pm, e.st);
+     std::vector<uint16_t> hs_host(4 * H);
+     CK(cudaMemcpyAsync(m.h_tp, m.d_tp, 32 * 4, cudaMemcpyDeviceToHost, e.st));
