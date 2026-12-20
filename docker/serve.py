@@ -126,7 +126,10 @@ def main():
             os.execv(engine, [engine, sub, *args, *sys.argv[2:]])
         if sys.argv[1:]:
             raise SystemExit("Unexpected arguments for ncx backend. Use run/s5check/spec2.")
-        os.environ.setdefault("NCX_ELASTIC_KV", "1")
+        if _env_bool("NCX_ELASTIC_KV", "0"):
+            os.environ["NCX_ELASTIC_KV"] = "1"
+        else:
+            os.environ.pop("NCX_ELASTIC_KV", None)
         ram_gib = os.environ.get("NCX_RAM_GIB", "32").strip()
         extra_config["user_args"] = ["--ram-gib", ram_gib]
         if dmtp := _resolve_model_file("DMTP5_FILE", "NemoChonk-Nano-95B-A7B-DMTP5.strata"):
