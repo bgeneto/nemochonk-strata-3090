@@ -1,0 +1,78 @@
+diff --git a/engine/src/nemochonk/nc_engine.cu b/engine/src/nemochonk/nc_engine.cu
+index b485eb5..586c30a 100644
+--- a/engine/src/nemochonk/nc_engine.cu
++++ b/engine/src/nemochonk/nc_engine.cu
+@@ -722,8 +722,8 @@ struct NcEngine::Impl {
+     bool verify_ready=false;
+     bool stable = false, quant_a = false, quant_b = false, quant_c = false;
+     int q8_count = 0, low_count = 0;
+-    int low_bits=0;
+-    bool low_trunk=false, low_head=false;
++    int low_bits=0, low_head_bits=0;
++    bool low_trunk=false;
+     size_t low_bytes_saved=0;
+     bool q8all=false, replicated=false;
+     int stage_min=0, stage_warm=0;
+@@ -738,7 +738,7 @@ struct NcEngine::Impl {
+     unsigned* gate_counts=nullptr;
+     int packing(const std::string& name) const {
+         if (q8all && (name=="mtp_linear.weight" || name.find("mtp_layers.")==0)) return 2;
+-        if (name == "output.weight") return low_head ? low_bits : quant_c ? 2 : 0;
++        if (name == "output.weight") return low_head_bits ? low_head_bits : quant_c ? 2 : 0;
+         if (name.find("layers.")!=0 || name.size()<7) return 0;
+         if (low_bits) {
+             auto attn=name.find(".attention.w");
+@@ -2338,9 +2338,19 @@ bool NcEngine::load_local(const NcEngineOpts& opts,int rank,std::string& err,con
+     opts_ = opts;
+     opts_.resolve_freeze();
+     const auto& q=opts.dense_quant;
+-    impl_->low_bits=q=="q4trunk"?4:(q=="q6gdp"||q=="q6trunk"||q=="q6all")?6:0;
+-    impl_->low_trunk=q=="q4trunk"||q=="q6trunk"||q=="q6all";
+-    impl_->low_head=q=="q6all";
++    if (q=="q4gdp" || q=="q4trunk" || q=="hybrid" || q=="q4q6" || q=="q4all") {
++        impl_->low_bits=4;
++        impl_->low_trunk=(q!="q4gdp");
++        impl_->low_head_bits=(q=="hybrid"||q=="q4q6")?6:(q=="q4all")?4:0;
++    } else if (q=="q6gdp" || q=="q6trunk" || q=="q6all") {
++        impl_->low_bits=6;
++        impl_->low_trunk=(q!="q6gdp");
++        impl_->low_head_bits=(q=="q6all")?6:0;
++    } else {
++        impl_->low_bits=0;
++        impl_->low_trunk=false;
++        impl_->low_head_bits=0;
++    }
+     impl_->low_count=0;
+     impl_->low_bytes_saved=0;
+     impl_->stage_min=opts.stage_min;
+@@ -2387,7 +2397,7 @@ bool NcEngine::load_local(const NcEngineOpts& opts,int rank,std::string& err,con
+         err="early CPU dispatch requires split-fast and shortcut overlap; hints require early CPU and horizon 1 or 2";
+         return false;
+     }
+-    if(impl_->low_bits==4 && rank>=0){err="q4trunk requires split placement";return false;}
++    if(impl_->low_bits==4 && rank>=0){err="Q4 dense quantization requires split placement";return false;}
+     if(impl_->low_bits && rank<0 && !impl_->split_fast){err="Low-bit split requires --split-fast";return false;}
+     impl_->profile.clear();
+     if(impl_->trace.is_open()) impl_->trace.close();
+@@ -3260,7 +3270,7 @@ bool NcEngine::load_local(const NcEngineOpts& opts,int rank,std::string& err,con
+             NC_CUDA_CHECK(cudaMemcpy(g.table,impl_->tok_embeddings.get(),emb_elems*2,cudaMemcpyHostToDevice));
+         }
+     }
+-    int expected_low=impl_->low_bits?224+64*int(impl_->low_trunk)+int(impl_->low_head):0;
++    int expected_low=impl_->low_bits?224+64*int(impl_->low_trunk)+int(impl_->low_head_bits!=0):0;
+     if(impl_->low_count!=expected_low){
+         err="unexpected low-bit matrix count "+std::to_string(impl_->low_count);return false;
+     }
+diff --git a/engine/src/nemochonk/nc_main.cpp b/engine/src/nemochonk/nc_main.cpp
+index 2072986..81793ca 100644
+--- a/engine/src/nemochonk/nc_main.cpp
++++ b/engine/src/nemochonk/nc_main.cpp
+@@ -122,7 +122,7 @@ void print_usage() {
+         "  --ids CSV              Comma-separated token IDs\n"
+         "  --gen N                Max tokens to generate (default: 128)\n"
+         "  --dense-quant MODE     bf16 (default), fp8, q8, head, fp8+q8, fp8+head, q8+head, all, q8all\n"
+-        "                         Low-bit presets: q4trunk, q6gdp, q6trunk, q6all (+ LM head)\n"
++        "                         Low-bit presets: q4gdp, q4trunk, hybrid (q4q6), q4all, q6gdp, q6trunk, q6all\n"
+         "  --split-fast           Official sm86 split kernels and fixed routing (implies stable)\n"
+         "  --split-early-cpu      Publish verified sparse decode batches to the CPU in one pass\n"
+         "  --split-pipe           Pipeline fully resident split prefill with --graphs\n"

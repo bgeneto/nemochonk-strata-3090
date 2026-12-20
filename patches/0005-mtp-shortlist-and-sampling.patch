@@ -1,0 +1,461 @@
+diff --git a/engine/src/nemochonk/nc_engine.cu b/engine/src/nemochonk/nc_engine.cu
+index 586c30a..ca21e15 100644
+--- a/engine/src/nemochonk/nc_engine.cu
++++ b/engine/src/nemochonk/nc_engine.cu
+@@ -34,6 +34,7 @@
+ #include <filesystem>
+ #include <fstream>
+ #include <numeric>
++#include <random>
+ #include <thread>
+ #include "nc_prefetch_sm86.cuh"
+ 
+@@ -72,6 +73,114 @@ static __global__ void draft_probability(const float* val, int* ids) {
+     if(threadIdx.x==0)ids[1]=__float_as_int(1.f/x);
+ }
+ 
++struct SparseDist {
++    std::vector<std::pair<int, float>> entries;
++};
++
++static void build_sparse_probs(const float* logits, int V, float temp, float top_p,
++                               float min_p, int top_k, SparseDist& out) {
++    out.entries.clear();
++    if (V <= 0) return;
++    float max_l = logits[0];
++    int best = 0;
++    for (int i = 1; i < V; ++i) {
++        if (logits[i] > max_l) { max_l = logits[i]; best = i; }
++    }
++    if (temp <= 0.0f) {
++        out.entries.push_back({best, 1.0f});
++        return;
++    }
++    const float inv_t = 1.0f / temp;
++    float min_logit_cut = -1e30f;
++    if (min_p > 0.0f && min_p < 1.0f) {
++        min_logit_cut = max_l + temp * std::log(min_p);
++    }
++    std::vector<std::pair<float, int>> cands;
++    cands.reserve(4096);
++    for (int i = 0; i < V; ++i) {
++        float l = logits[i];
++        if (l >= min_logit_cut) cands.push_back({l, i});
++    }
++    if (cands.empty()) {
++        out.entries.push_back({best, 1.0f});
++        return;
++    }
++    std::sort(cands.begin(), cands.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
++    if (top_k > 0 && (int)cands.size() > top_k) cands.resize((size_t)top_k);
++    double sum = 0.0;
++    std::vector<double> probs(cands.size());
++    for (size_t i = 0; i < cands.size(); ++i) {
++        probs[i] = std::exp((double)((cands[i].first - max_l) * inv_t));
++        sum += probs[i];
++    }
++    const double inv_sum = 1.0 / sum;
++    for (auto& p : probs) p *= inv_sum;
++    size_t keep = probs.size();
++    if (top_p > 0.0f && top_p < 1.0f) {
++        double cum = 0.0;
++        for (size_t i = 0; i < probs.size(); ++i) {
++            cum += probs[i];
++            if (cum >= (double)top_p) { keep = i + 1; break; }
++        }
++    }
++    double kept_sum = 0.0;
++    for (size_t i = 0; i < keep; ++i) kept_sum += probs[i];
++    const double inv_kept = 1.0 / kept_sum;
++    out.entries.reserve(keep);
++    for (size_t i = 0; i < keep; ++i) {
++        out.entries.push_back({cands[i].second, static_cast<float>(probs[i] * inv_kept)});
++    }
++}
++
++static int sample_sparse(const SparseDist& dist, std::mt19937_64& rng) {
++    if (dist.entries.empty()) return 0;
++    double total = 0.0;
++    for (const auto& kv : dist.entries) total += kv.second;
++    std::uniform_real_distribution<double> u(0.0, total);
++    double r = u(rng), acc = 0.0;
++    for (const auto& kv : dist.entries) {
++        acc += kv.second;
++        if (r <= acc) return kv.first;
++    }
++    return dist.entries.back().first;
++}
++
++static float lookup_sparse(const SparseDist& dist, int token_id) {
++    for (const auto& kv : dist.entries) {
++        if (kv.first == token_id) return kv.second;
++    }
++    return 0.0f;
++}
++
++static int sample_residual(const SparseDist& p, const SparseDist& q, std::mt19937_64& rng) {
++    auto p_by_id = p.entries;
++    auto q_by_id = q.entries;
++    auto by_id = [](const auto& a, const auto& b) { return a.first < b.first; };
++    std::sort(p_by_id.begin(), p_by_id.end(), by_id);
++    std::sort(q_by_id.begin(), q_by_id.end(), by_id);
++    std::vector<std::pair<int, double>> res;
++    res.reserve(p_by_id.size());
++    double sum = 0.0;
++    size_t qi = 0;
++    for (const auto& kv : p_by_id) {
++        while (qi < q_by_id.size() && q_by_id[qi].first < kv.first) ++qi;
++        double qv = (qi < q_by_id.size() && q_by_id[qi].first == kv.first) ? q_by_id[qi].second : 0.0;
++        double diff = static_cast<double>(kv.second) - qv;
++        if (diff > 0.0) {
++            res.push_back({kv.first, diff});
++            sum += diff;
++        }
++    }
++    if (sum <= 0.0 || res.empty()) return sample_sparse(p, rng);
++    std::uniform_real_distribution<double> u(0.0, sum);
++    double r = u(rng), acc = 0.0;
++    for (const auto& kv : res) {
++        acc += kv.second;
++        if (r <= acc) return kv.first;
++    }
++    return res.back().first;
++}
++
+ __global__ void pack_dense(const __nv_bfloat16* in, int8_t* q, __half* scales,
+                            uint8_t* fp, uint8_t* ue, const float* official, int n) {
+     int i = blockIdx.x * blockDim.x + threadIdx.x;
+@@ -443,6 +552,7 @@ struct GpuCtx {
+     float*         d_readout_logit = nullptr;
+     __nv_bfloat16* d_final_norm_w = nullptr;
+     NcLinearWeight output_w;
++    NcLinearWeight mtp_output_w;
+     __nv_bfloat16* d_final_h = nullptr;
+     __nv_bfloat16* d_saved_last_h = nullptr;
+     __nv_bfloat16* d_mtp_concat = nullptr;
+@@ -828,6 +938,51 @@ struct NcEngine::Impl {
+         return true;
+     }
+ 
++    bool load_mtp_draft_head(GpuCtx& g, int draft_vocab, int H, NcLinearWeight& out, std::string& err) {
++        out = NcLinearWeight{};
++        out.N = draft_vocab;
++        out.K = H;
++        out.bits = 4;
++        if (H % 64 || draft_vocab <= 0 || draft_vocab % 32 || int64_t(draft_vocab) * H > INT32_MAX - 256) {
++            err = "unsupported MTP draft head shape";
++            return false;
++        }
++        const TensorLoc* loc = st.find("output.weight");
++        if (!loc || loc->dtype != "BF16" || loc->shape.size() != 2 ||
++            loc->shape[0] < draft_vocab || loc->shape[1] != H || loc->col_rank >= 0) {
++            err = "invalid output.weight for MTP draft shortlist";
++            return false;
++        }
++        const int n = draft_vocab * H;
++        TensorLoc sub = *loc;
++        sub.shape = {draft_vocab, H};
++        sub.nbytes = size_t(n) * 2;
++        std::vector<uint16_t> buf(static_cast<size_t>(n));
++        if (!st.read_into(sub, buf.data(), sub.nbytes, err)) {
++            err = "output.weight shortlist: " + err;
++            return false;
++        }
++        const size_t bytes = size_t(n) / 2;
++        out.q8 = g.dev_alloc<int8_t>(bytes, err);
++        out.scale = g.dev_alloc<__half>(size_t(n) / 32, err);
++        if (!out.q8 || !out.scale) return false;
++        if (!g.act) g.act = g.dev_alloc<int8_t>(4 * 12288 * 9 / 8, err);
++        if (!g.act) return false;
++        out.act = g.act;
++        __nv_bfloat16* tmp = nullptr;
++        struct Temp {
++            __nv_bfloat16*& w;
++            ~Temp() { if (w) cudaFree(w); }
++        } guard{tmp};
++        if (!g.has_vram_headroom(sub.nbytes, err)) return false;
++        NC_CUDA_CHECK(cudaMalloc(&tmp, sub.nbytes));
++        NC_CUDA_CHECK(cudaMemcpyAsync(tmp, buf.data(), sub.nbytes, cudaMemcpyHostToDevice, g.stream));
++        sm86::nc_dense_pack_sm86(tmp, sm86::Q4_H64::from(out.q8, out.scale, n), n, g.stream);
++        NC_CUDA_CHECK(cudaGetLastError());
++        NC_CUDA_CHECK(cudaStreamSynchronize(g.stream));
++        return true;
++    }
++
+     bool upload_linear(GpuCtx& g, const std::string& weight_name, int N, int K, NcLinearWeight& out, std::string& err) {
+         out = NcLinearWeight{};
+         out.tp=rank>=0;
+@@ -2360,14 +2515,16 @@ bool NcEngine::load_local(const NcEngineOpts& opts,int rank,std::string& err,con
+     impl_->admissions={};
+     impl_->prefill=false;
+     impl_->split_fast = rank<0 && opts.split_fast;
+-    if((opts.mtp_floor!=0 || opts.reclaim_prefill || opts.route_packet || opts.split_profile ||
+-        opts.split_segments || opts.draft_slots!=-1 || opts.last_slots!=-1) && !impl_->split_fast){
++    if((opts.mtp_floor!=0 || opts.mtp_draft_vocab!=0 || opts.mtp_sample || opts.reclaim_prefill ||
++        opts.route_packet || opts.split_profile || opts.split_segments || opts.draft_slots!=-1 ||
++        opts.last_slots!=-1) && !impl_->split_fast){
+         err="split tuning requires --split-fast on split placement";return false;
+     }
+     if(!(opts.mtp_floor>=0 && opts.mtp_floor<=1) || opts.draft_slots < -1 || opts.draft_slots>512 ||
+-       opts.last_slots < -1 || opts.last_slots>512 ||
+-       ((opts.draft_slots>=0 || opts.mtp_floor>0) && !opts.load_mtp)){
+-        err="invalid MTP floor or split slot count (draft controls require MTP)";return false;
++       opts.last_slots < -1 || opts.last_slots>512 || opts.mtp_draft_vocab < 0 ||
++       (opts.mtp_draft_vocab > 0 && (opts.mtp_draft_vocab % 32 != 0 || !opts.load_mtp)) ||
++       ((opts.draft_slots>=0 || opts.mtp_floor>0 || opts.mtp_sample) && !opts.load_mtp)){
++        err="invalid MTP floor, draft vocab, or split slot count (draft controls require MTP)";return false;
+     }
+     if(opts.reclaim_prefill && (!opts.tp_wy || opts.max_chunk<64 || opts_.stage_warm ||
+         opts_.cache_budget || opts_.cache_warm ||
+@@ -3007,6 +3164,18 @@ bool NcEngine::load_local(const NcEngineOpts& opts,int rank,std::string& err,con
+             if (!(gl.d_mtp_concat     = gl.dev_alloc<__nv_bfloat16>((size_t)Tmax * 2 * H, err))) return false;
+             if (!(gl.d_mtp_x          = gl.dev_alloc<__nv_bfloat16>((size_t)Tmax * H, err))) return false;
+             if (!(gl.d_mtp_res        = gl.dev_alloc<__nv_bfloat16>((size_t)Tmax * H, err))) return false;
++            if (opts.mtp_draft_vocab > 0) {
++                if (opts.mtp_draft_vocab > cfg_.vocab_size) {
++                    err = "--mtp-draft-vocab exceeds model vocabulary";
++                    return false;
++                }
++                if (!impl_->load_mtp_draft_head(gl, opts.mtp_draft_vocab, H, gl.mtp_output_w, err)) return false;
++                if (!opts.quiet) {
++                    std::fprintf(stderr, "[mtp] draft shortlist head: %d/%d rows in Q4_H64 (%.1f MiB)\n",
++                                 opts.mtp_draft_vocab, cfg_.vocab_size,
++                                 double(size_t(opts.mtp_draft_vocab) * H / 2 + size_t(opts.mtp_draft_vocab) * H / 16) / (1024.0 * 1024.0));
++                }
++            }
+             m.loaded = true;
+             placement_.mtp_loaded = true;
+             gl.draft_bytes=gl.allocated-gl.block_bytes-gl.scratch-gl.head_bytes;
+@@ -3739,16 +3908,19 @@ bool NcEngine::step_split(int last_token,int depth,std::vector<int>& out_tokens,
+     int cur_tok = last_token;
+     __nv_bfloat16* cur_h = gl.d_saved_last_h;
+ 
++    const NcLinearWeight& draft_w = gl.mtp_output_w.q8 ? gl.mtp_output_w : gl.output_w;
++    const int draft_vocab = gl.mtp_output_w.q8 ? gl.mtp_output_w.N : cfg_.vocab_size;
++
+     for (int d = 0; d < depth; ++d) {
+         if (m.pos >= opts_.max_ctx) break;
+         impl_->run_mtp_step(gl, cfg_, cur_tok, cur_h, gl.d_final_h,
+                             opts_.shortcut_overlap, opts_.promote_thresh, stats_);
+         cur_h = gl.d_final_h;
+-        nc_linear_f32(gl.cublas, gl.d_final_h, gl.output_w, gl.d_logits, 1, gl.d_fp8_deq, gl.stream);
+-        nc_argmax_f32(gl.d_logits, cfg_.vocab_size, gl.d_argmax_id, gl.d_argmax_val, gl.stream);
++        nc_linear_f32(gl.cublas, gl.d_final_h, draft_w, gl.d_logits, 1, gl.d_fp8_deq, gl.stream);
++        nc_argmax_f32(gl.d_logits, draft_vocab, gl.d_argmax_id, gl.d_argmax_val, gl.stream);
+         int pair[2]={};
+         if(opts_.mtp_floor>0){
+-            draft_sum<<<32,256,0,gl.stream>>>(gl.d_logits,cfg_.vocab_size,gl.d_argmax_val);
++            draft_sum<<<32,256,0,gl.stream>>>(gl.d_logits,draft_vocab,gl.d_argmax_val);
+             draft_probability<<<1,32,0,gl.stream>>>(gl.d_argmax_val,gl.d_argmax_id);
+         }
+         NC_CUDA_CHECK(cudaMemcpyAsync(pair,gl.d_argmax_id,opts_.mtp_floor>0?sizeof(pair):sizeof(int),
+@@ -3837,6 +4009,14 @@ bool NcEngine::step_split(int last_token,int depth,std::vector<int>& out_tokens,
+     stats_.mtp_accepted += (uint64_t)accepted;
+     stats_.mtp_steps += 1;
+ 
++    return finish_split_verify(saved_pos, saved_mtp_pos, draft_ids, accepted, err);
++}
++
++bool NcEngine::finish_split_verify(int saved_pos, int saved_mtp_pos, const std::vector<int>& draft_ids,
++                                   int accepted, std::string& err) {
++    const int H = cfg_.dim;
++    auto& gl = impl_->gpus[(size_t)impl_->mtp.gpu_slot];
++    auto& m = impl_->mtp;
+     // 4. ZERO-REPLAY on-device GDP state rollback to exact index `accepted` (10 microseconds D2D!)
+     if (accepted < (int)draft_ids.size()) {
+         const size_t q_sz = (size_t)cfg_.gdp_q_dim() * 3;
+@@ -3883,4 +4063,117 @@ bool NcEngine::step_split(int last_token,int depth,std::vector<int>& out_tokens,
+     return true;
+ }
+ 
++bool NcEngine::step_mtp_sample(int last_token, int depth, float temp, float top_p, float min_p, int top_k,
++                               uint64_t& rng_state, std::vector<int>& out_tokens, std::string& err) {
++    out_tokens.clear();
++    std::mt19937_64 rng(rng_state);
++    if (!impl_->mtp.loaded || depth <= 0 || tp_ || (impl_->split_fast && cur_pos_ >= opts_.max_ctx - 1)) {
++        std::vector<float> logits;
++        if (!forward_tokens(&last_token, 1, true, &logits, nullptr, err)) return false;
++        SparseDist p;
++        build_sparse_probs(logits.data(), cfg_.vocab_size, temp, top_p, min_p, top_k, p);
++        out_tokens.push_back(sample_sparse(p, rng));
++        rng_state = rng();
++        return true;
++    }
++    depth = impl_->split_fast ? std::min({depth, 3, opts_.max_ctx - cur_pos_ - 1}) : std::min(depth, 3);
++
++    auto& gl = impl_->gpus[(size_t)impl_->mtp.gpu_slot];
++    auto& m = impl_->mtp;
++    NC_CUDA_CHECK(cudaSetDevice(gl.dev_id));
++
++    const int saved_pos = cur_pos_;
++    const int saved_mtp_pos = m.pos;
++    if (!impl_->phase(1, stats_, err)) return false;
++    NC_CUDA_CHECK(cudaSetDevice(gl.dev_id));
++
++    impl_->prefill = false;
++    if (impl_->cache_budget) impl_->admissions.begin(impl_->cache_budget);
++    const NcLinearWeight& draft_w = gl.mtp_output_w.q8 ? gl.mtp_output_w : gl.output_w;
++    const int draft_vocab = gl.mtp_output_w.q8 ? gl.mtp_output_w.N : cfg_.vocab_size;
++
++    std::vector<int> draft_ids;
++    std::vector<SparseDist> draft_dists;
++    draft_ids.reserve((size_t)depth);
++    draft_dists.reserve((size_t)depth);
++    std::vector<float> draft_logits((size_t)draft_vocab);
++
++    int cur_tok = last_token;
++    __nv_bfloat16* cur_h = gl.d_saved_last_h;
++    for (int d = 0; d < depth; ++d) {
++        if (m.pos >= opts_.max_ctx) break;
++        impl_->run_mtp_step(gl, cfg_, cur_tok, cur_h, gl.d_final_h,
++                            opts_.shortcut_overlap, opts_.promote_thresh, stats_);
++        cur_h = gl.d_final_h;
++        nc_linear_f32(gl.cublas, gl.d_final_h, draft_w, gl.d_logits, 1, gl.d_fp8_deq, gl.stream);
++        NC_CUDA_CHECK(cudaMemcpyAsync(draft_logits.data(), gl.d_logits,
++                                      (size_t)draft_vocab * sizeof(float), cudaMemcpyDeviceToHost, gl.stream));
++        NC_CUDA_CHECK(cudaStreamSynchronize(gl.stream));
++        SparseDist q_d;
++        build_sparse_probs(draft_logits.data(), draft_vocab, temp, top_p, min_p, top_k, q_d);
++        int pred = sample_sparse(q_d, rng);
++        float q_prob = lookup_sparse(q_d, pred);
++        if (!draft_allowed(q_prob, opts_.mtp_floor)) break;
++        draft_ids.push_back(pred);
++        draft_dists.push_back(std::move(q_d));
++        cur_tok = pred;
++    }
++
++    bool old_mtp_flag = m.loaded;
++    m.loaded = false;
++    impl_->record_gdp_hist = true;
++    std::vector<int> verify_in;
++    verify_in.reserve((size_t)draft_ids.size() + 1);
++    verify_in.push_back(last_token);
++    for (int d : draft_ids) verify_in.push_back(d);
++    const int Vlen = (int)verify_in.size();
++    ++stats_.widths[Vlen - 1];
++
++    bool ok = forward_tokens(verify_in.data(), Vlen, false, nullptr, nullptr, err);
++    impl_->record_gdp_hist = false;
++    m.loaded = old_mtp_flag;
++    if (!ok) return false;
++
++    NC_CUDA_CHECK(cudaSetDevice(gl.dev_id));
++    if (!impl_->verify_ready) {
++        nc_linear_f32(gl.cublas, gl.d_final_h, gl.output_w, gl.d_logits, Vlen, gl.d_fp8_deq, gl.stream);
++    }
++    std::vector<float> verify_logits((size_t)Vlen * (size_t)cfg_.vocab_size);
++    NC_CUDA_CHECK(cudaMemcpyAsync(verify_logits.data(), gl.d_logits,
++                                  verify_logits.size() * sizeof(float), cudaMemcpyDeviceToHost, gl.stream));
++    NC_CUDA_CHECK(cudaStreamSynchronize(gl.stream));
++
++    std::uniform_real_distribution<double> u01(0.0, 1.0);
++    SparseDist p_d;
++    int accepted = 0;
++    bool hit_eos = false;
++    for (size_t d = 0; d < draft_ids.size(); ++d) {
++        build_sparse_probs(verify_logits.data() + d * (size_t)cfg_.vocab_size,
++                           cfg_.vocab_size, temp, top_p, min_p, top_k, p_d);
++        int x = draft_ids[d];
++        double p_x = lookup_sparse(p_d, x);
++        double q_x = lookup_sparse(draft_dists[d], x);
++        if (q_x > 0.0 && u01(rng) * q_x <= p_x) {
++            out_tokens.push_back(x);
++            if (x == 2) { hit_eos = true; break; }
++            accepted++;
++        } else {
++            out_tokens.push_back(sample_residual(p_d, draft_dists[d], rng));
++            break;
++        }
++    }
++    if (!hit_eos && accepted == (int)draft_ids.size()) {
++        build_sparse_probs(verify_logits.data() + draft_ids.size() * (size_t)cfg_.vocab_size,
++                           cfg_.vocab_size, temp, top_p, min_p, top_k, p_d);
++        out_tokens.push_back(sample_sparse(p_d, rng));
++    }
++
++    rng_state = rng();
++    stats_.mtp_drafted += (uint64_t)draft_ids.size();
++    stats_.mtp_accepted += (uint64_t)accepted;
++    stats_.mtp_steps += 1;
++
++    return finish_split_verify(saved_pos, saved_mtp_pos, draft_ids, accepted, err);
++}
++
+ }  // namespace strata::nemochonk
+diff --git a/engine/src/nemochonk/nc_engine.hpp b/engine/src/nemochonk/nc_engine.hpp
+index 026061a..5ce4001 100644
+--- a/engine/src/nemochonk/nc_engine.hpp
++++ b/engine/src/nemochonk/nc_engine.hpp
+@@ -83,6 +83,8 @@ struct NcEngineOpts {
+     bool shortcut_overlap = true;       // overlap CPU cold experts with GPU mixer + shared + hot experts
+     bool load_mtp = false;              // load mtp_layers.0 + mtp_linear for speculative drafting
+     int mtp_depth = 3;                  // split 1..3, TP4 1..5 draft steps
++    int mtp_draft_vocab = 0;            // 0 = full vocab, >0 = Q4_H64 shortlist draft head (e.g. 49152)
++    bool mtp_sample = false;            // enable lossless non-greedy speculative rejection sampling
+     std::string dump_taps_dir;          // optional directory to dump FP32 layer taps for parity checks
+     std::string cvec_file;              // NCV1 projection after each wide residual write
+     float cvec_scale = 1.0f;
+@@ -167,6 +169,8 @@ public:
+     bool forward_image(const uint16_t* embeddings, int tokens, std::string& err);
+ 
+     bool step_mtp_greedy(int last_token, int depth, std::vector<int>& out_tokens, std::string& err);
++    bool step_mtp_sample(int last_token, int depth, float temp, float top_p, float min_p, int top_k,
++                         uint64_t& rng_state, std::vector<int>& out_tokens, std::string& err);
+     bool set_mtp_floor(float floor);
+ 
+     // Teacher-forced quality check. Run the actual draft+verify graph,
+@@ -183,6 +187,8 @@ public:
+ private:
+     bool step_split(int token,int depth,std::vector<int>& out,std::string& err,
+                     std::vector<float>* first_logits);
++    bool finish_split_verify(int saved_pos, int saved_mtp_pos, const std::vector<int>& draft_ids,
++                             int accepted, std::string& err);
+     struct Tp;
+     std::unique_ptr<Tp> tp_;
+     struct Cvec;
+diff --git a/engine/src/nemochonk/nc_main.cpp b/engine/src/nemochonk/nc_main.cpp
+index 81793ca..36c54c3 100644
+--- a/engine/src/nemochonk/nc_main.cpp
++++ b/engine/src/nemochonk/nc_main.cpp
+@@ -181,6 +181,8 @@ void print_usage() {
+         "  --seed N               RNG seed (default: 42)\n"
+         "  --mtp 0|1              Enable MTP speculative head (default: 0)\n"
+         "  --mtp-depth K          Alias for --mtp-drafts, split supports 1..3\n"
++        "  --mtp-draft-vocab N    Q4_H64 shortlist draft head rows (0 = full vocab, e.g. 49152)\n"
++        "  --mtp-sample 0|1       Non-greedy speculative rejection sampling (default: 0)\n"
+         "  --dump-taps DIR        Dump FP32 layer taps & top-32 logits for parity verification\n"
+         "  --cvec FILE            Project wide residual streams using an NCV1 basis\n"
+         "  --cvec-scale F         Multiply per-direction strengths (default: 1.0)\n"
+@@ -351,6 +354,7 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
+         std::fflush(stdout);
+ 
+         std::mt19937_64 rng(seed);
++        uint64_t mtp_rng_state = seed;
+         const int budget = prefill_only || stopped ? 0 : std::min(max_new, opts.max_ctx - eng.cur_pos());
+         const char* reason = "length";
+         if (budget > 0 && temp > 0) next_id = sample_logits(logits, temp, top_p, min_p, top_k, rng);
+@@ -360,9 +364,13 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
+             ++generated;
+             if (next_id == TekkenTokenizer::ID_EOS) { reason = "stop"; break; }
+             if (generated >= budget) break;
+-            if (opts.load_mtp && temp <= 0 && images.empty() && budget - generated > 1) {
++            if (opts.load_mtp && (temp <= 0 || opts.mtp_sample) && images.empty() && budget - generated > 1) {
+                 std::vector<int> draft;
+-                if (!eng.step_mtp_greedy(next_id, std::min(opts.mtp_depth, budget - generated - 1), draft, err)) return false;
++                const int depth = std::min(opts.mtp_depth, budget - generated - 1);
++                const bool step_ok = (temp <= 0)
++                    ? eng.step_mtp_greedy(next_id, depth, draft, err)
++                    : eng.step_mtp_sample(next_id, depth, temp, top_p, min_p, top_k, mtp_rng_state, draft, err);
++                if (!step_ok) return false;
+                 if (draft.empty()) { err = "empty_mtp_step"; return false; }
+                 for (size_t i = 0; i + 1 < draft.size() && !stopped; ++i) {
+                     std::printf("T %d\n", draft[i]);
+@@ -464,6 +472,8 @@ int main(int argc, char** argv) {
+         else if (a == "--last-slots") opts.last_slots = std::stoi(nx());
+         else if (a == "--draft-slots") opts.draft_slots = std::stoi(nx());
+         else if (a == "--mtp-floor") opts.mtp_floor = std::stof(nx());
++        else if (a == "--mtp-draft-vocab") opts.mtp_draft_vocab = std::stoi(nx());
++        else if (a == "--mtp-sample") toggle(opts.mtp_sample);
+         else if (a == "--reclaim-prefill") opts.reclaim_prefill = true;
+         else if (a == "--route-packet") opts.route_packet = true;
+         else if (a == "--split-segments") opts.split_segments = true;

@@ -1,0 +1,129 @@
+diff --git a/engine/src/nemochonk/nc_engine.cu b/engine/src/nemochonk/nc_engine.cu
+index ca21e15..b3e0a12 100644
+--- a/engine/src/nemochonk/nc_engine.cu
++++ b/engine/src/nemochonk/nc_engine.cu
+@@ -3764,15 +3764,14 @@ bool NcEngine::forward_input(const int* token_ids, const uint16_t* embeddings, i
+                              gl.d_final_norm_w, gl.d_final_h,
+                              chunk, H, R, cfg_.norm_eps, gl.stream);
+ 
+-        // If MTP is loaded and this is a multi-token prefill, populate MTP KV cache in ONE batched pass
+-        // including the boundary pair (token[done], prev_chunk_last_h) when done > 0!
+-        if (impl_->mtp.loaded && T > 1) {
+-            if (done > 0 && impl_->mtp.pos < opts_.max_ctx) {
++        // Keep MTP KV synchronized across multi-chunk prefill, resumed turns, and 1-token steps.
++        if (impl_->mtp.loaded && !impl_->record_gdp_hist) {
++            if ((done > 0 || (cur_pos_ > 0 && impl_->mtp.pos == cur_pos_ - 1)) && impl_->mtp.pos < opts_.max_ctx) {
+                 impl_->pipe_ids=pipe?prompt+done:nullptr;
+                 impl_->run_mtp_step(gl, cfg_, token_ids[done], gl.d_saved_last_h,
+                                     nullptr, opts_.shortcut_overlap, 0, stats_);
+             }
+-            int mtp_batch = std::min(chunk - 1, opts_.max_ctx - impl_->mtp.pos);
++            int mtp_batch = (chunk > 1) ? std::min(chunk - 1, opts_.max_ctx - impl_->mtp.pos) : 0;
+             if (mtp_batch > 0) {
+                 // Without a device embedding table, trunk and draft share a
+                 // pinned host buffer. A fully resident MoE has no router D2H
+diff --git a/engine/src/nemochonk/nc_main.cpp b/engine/src/nemochonk/nc_main.cpp
+index 36c54c3..76876d0 100644
+--- a/engine/src/nemochonk/nc_main.cpp
++++ b/engine/src/nemochonk/nc_main.cpp
+@@ -276,6 +276,9 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
+         wake.notify_all();
+     });
+ 
++    std::vector<int> session_ids;
++    bool session_valid = false;
++
+     auto request = [&](const std::string& line, std::string& err) -> bool {
+         if (line.rfind("GEN ", 0) != 0) { err = "unsupported_command"; return false; }
+         std::istringstream args(line.substr(4));
+@@ -318,7 +321,22 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
+             return false;
+         }
+         const auto pp_start = Clock::now();
+-        eng.reset_state();
++        size_t reused = 0;
++        const bool tracking_base = images.empty();
++        bool tracking = tracking_base;
++        const bool can_resume = session_valid && tracking_base && !session_ids.empty() &&
++                                ids.size() > session_ids.size() &&
++                                eng.cur_pos() == static_cast<int>(session_ids.size()) &&
++                                std::equal(session_ids.begin(), session_ids.end(), ids.begin());
++        if (can_resume) {
++            reused = session_ids.size();
++            std::printf("RESUME %zu\n", reused);
++            std::fflush(stdout);
++        } else {
++            eng.reset_state();
++            session_ids.clear();
++            session_valid = false;
++        }
+         eng.reset_stats();
+         size_t image_index = 0;
+         size_t prompt_tokens = ids.size();
+@@ -328,7 +346,7 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
+             return eng.forward_tokens(input, count, sample && temp > 0, sample && temp > 0 ? &logits : nullptr,
+                                       sample && temp <= 0 ? &next_id : nullptr, err);
+         };
+-        for (size_t pos = 0; pos < ids.size() && !stopped;) {
++        for (size_t pos = reused; pos < ids.size() && !stopped;) {
+             if (ids[pos] == img) {
+                 std::vector<uint16_t> embeddings;
+                 int count = 0;
+@@ -344,6 +362,7 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
+                 size_t end = pos + 1;
+                 while (end < ids.size() && ids[end] != img && end - pos < size_t(opts.max_chunk)) ++end;
+                 if (!forward(ids.data() + pos, static_cast<int>(end - pos), end == ids.size())) return false;
++                if (tracking) session_ids.insert(session_ids.end(), ids.begin() + pos, ids.begin() + end);
+                 pos = end;
+             }
+         }
+@@ -372,24 +391,36 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
+                     : eng.step_mtp_sample(next_id, depth, temp, top_p, min_p, top_k, mtp_rng_state, draft, err);
+                 if (!step_ok) return false;
+                 if (draft.empty()) { err = "empty_mtp_step"; return false; }
++                bool draft_eos = false;
+                 for (size_t i = 0; i + 1 < draft.size() && !stopped; ++i) {
+                     std::printf("T %d\n", draft[i]);
+                     std::fflush(stdout);
+                     ++generated;
+-                    if (draft[i] == TekkenTokenizer::ID_EOS) { reason = "stop"; break; }
++                    if (draft[i] == TekkenTokenizer::ID_EOS) { reason = "stop"; draft_eos = true; break; }
++                }
++                if (draft_eos) { tracking = false; break; }
++                if (tracking && !stopped) {
++                    session_ids.push_back(next_id);
++                    session_ids.insert(session_ids.end(), draft.begin(), draft.end() - 1);
+                 }
+-                if (std::strcmp(reason, "stop") == 0) break;
+                 next_id = draft.back();
+             } else {
+                 if (!forward(&next_id, 1, true)) return false;
++                if (tracking) session_ids.push_back(next_id);
+                 if (temp > 0) next_id = sample_logits(logits, temp, top_p, min_p, top_k, rng);
+             }
+         }
++        if (tracking && !stopped && session_ids.size() == static_cast<size_t>(eng.cur_pos())) {
++            session_valid = true;
++        } else {
++            session_valid = false;
++            session_ids.clear();
++        }
+         const double tg_ms = std::chrono::duration<double, std::milli>(Clock::now() - decode_start).count();
+         const auto& stats = eng.stats();
+-        std::printf("DONE %d %zu %.2f %.2f %s %llu %llu 0\n", generated, prompt_tokens, pp_ms, tg_ms,
++        std::printf("DONE %d %zu %.2f %.2f %s %llu %llu %zu\n", generated, prompt_tokens, pp_ms, tg_ms,
+                     stopped ? "stopped" : reason, (unsigned long long)stats.mtp_accepted,
+-                    (unsigned long long)stats.mtp_drafted);
++                    (unsigned long long)stats.mtp_drafted, reused);
+         std::fflush(stdout);
+         return true;
+     };
+@@ -409,6 +440,8 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
+         } catch (const std::exception&) {
+             err = "invalid_generation_request";
+         }
++        session_valid = false;
++        session_ids.clear();
+         std::printf("ERR %s\n", err.c_str());
+         std::fflush(stdout);
+     }

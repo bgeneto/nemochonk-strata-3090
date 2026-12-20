@@ -82,7 +82,7 @@ template <int Bits> static bool verify(cublasHandle_t handle, int width, int out
     // Scales are rounded to FP16 during packing, even in this exact fixture.
     const bool ok = max_error <= width * .00005f;
     std::printf("%s Q%d K=%d M=1..5 max abs error %.6f\n", ok ? "PASS" : "FAIL", Bits, width, max_error);
-    if (outputs == 3072 && ok) {
+    if ((outputs == 3072 || outputs == 49152) && ok) {
         constexpr int iterations = 200;
         cudaEvent_t start, end;
         check(cudaEventCreate(&start));
@@ -119,6 +119,7 @@ int main() {
     }
     ok &= verify<4>(handle, 3072, 3072);
     ok &= verify<6>(handle, 3072, 3072);
+    ok &= verify<4>(handle, 3072, 49152);
     cublasDestroy(handle);
     return ok ? EXIT_SUCCESS : EXIT_FAILURE;
 }
