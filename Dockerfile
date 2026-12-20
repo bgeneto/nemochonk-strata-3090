@@ -53,12 +53,15 @@ RUN cmake -G Ninja -S engine/src/nemochonk -B /build-ncx \
 
 FROM nvidia/cuda:12.8.1-devel-ubuntu24.04@sha256:520292dbb4f755fd360766059e62956e9379485d9e073bbd2f6e3c20c270ed66
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    ca-certificates python3 && rm -rf /var/lib/apt/lists/*
+    ca-certificates curl python3 && rm -rf /var/lib/apt/lists/*
 COPY --from=build /build/strata-nemochonk /build/nc_unit_test /build/lowbit_test /build/mmap_check /usr/local/bin/
 COPY --from=build-ncx /build-ncx/ncx /usr/local/bin/strata-nemochonk-ncx
 RUN ln -sf /usr/local/bin/strata-nemochonk-ncx /usr/local/bin/strata-ncx
 COPY --from=upstream-server /opt/strata-python /opt/strata-python
 COPY --from=upstream-server /strata/terminal /opt/strata/terminal
 COPY --from=upstream-server /strata/LICENSE /opt/strata/LICENSE
+COPY scripts/stage-compact-strata.sh scripts/stage-model.sh /opt/nemochonk/scripts/
+COPY docker/stage.sh /opt/nemochonk/stage.sh
 COPY docker/serve.py /opt/nemochonk/serve.py
+RUN chmod +x /opt/nemochonk/stage.sh /opt/nemochonk/scripts/*.sh
 ENTRYPOINT ["/opt/strata-python/bin/python", "/opt/nemochonk/serve.py"]

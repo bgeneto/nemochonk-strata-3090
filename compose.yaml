@@ -1,6 +1,34 @@
 name: nemochonk-strata-3090
 services:
+  stage:
+    image: nemochonk-strata-3090-server:latest
+    build:
+      context: .
+      args:
+        BUILD_JOBS: ${BUILD_JOBS:-1}
+    entrypoint: ["/bin/bash", "/opt/nemochonk/stage.sh"]
+    restart: "no"
+    environment:
+      AUTO_DOWNLOAD: ${AUTO_DOWNLOAD:-1}
+      STAGE_VERIFY_SHA: ${STAGE_VERIFY_SHA:-0}
+      ENGINE_BACKEND: ${ENGINE_BACKEND:-ncx}
+      STRATA_PACK: ${STRATA_PACK:-NemoChonk-Nano-95B-A7B-Compact.strata}
+      DMTP5_FILE: ${DMTP5_FILE-NemoChonk-Nano-95B-A7B-DMTP5.strata}
+      VISION_PACK: ${VISION_PACK-NemoChonk-Nano-95B-A7B-Vision.strata}
+      HF_TOKEN: ${HF_TOKEN:-}
+    volumes:
+      - type: bind
+        source: ${MODEL_DIR:?Set MODEL_DIR to the model checkpoint or .strata directory}
+        target: /model
+        read_only: false
+        bind:
+          create_host_path: true
+
   server:
+    image: nemochonk-strata-3090-server:latest
+    depends_on:
+      stage:
+        condition: service_completed_successfully
     mem_limit: ${HOST_MEMORY_LIMIT:-64g}
     memswap_limit: ${HOST_MEMORY_LIMIT:-64g}
     ulimits:
@@ -70,4 +98,4 @@ services:
         target: /model
         read_only: true
         bind:
-          create_host_path: false
+          create_host_path: true

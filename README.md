@@ -47,15 +47,22 @@ All patches preserve the original routed MXFP4 expert weights byte-for-byte whil
 
 ## Run the server (128 GB native Debian Linux defaults)
 
-### Option A: `ncx` + `Compact.strata` (default)
+### Option A: `ncx` + `Compact.strata` (default, auto-downloads on first run)
 
 ```sh
-bash scripts/stage-compact-strata.sh /path/to/nemochonk-compact-strata
 cp .env.example .env
 # Set MODEL_DIR=/path/to/nemochonk-compact-strata in .env
 docker compose up -d --build
 docker compose logs -f server
 ```
+
+On first run, the one-shot `stage` init service downloads and SHA-256-verifies the required model files directly into `MODEL_DIR` (`AUTO_DOWNLOAD=1` by default) while keeping the `server` container's `/model` mount `read_only: true`. On subsequent restarts, `stage` checks exact file sizes and exits in `<1 s`.
+
+Staging controls in `.env`:
+- `AUTO_DOWNLOAD=0`: skip the `stage` download step (e.g., offline or pre-staged directory).
+- `STAGE_VERIFY_SHA=1`: force full SHA-256 re-verification of existing files (default `0` verifies exact byte size on restart; new downloads are always SHA-256-verified).
+- `HF_TOKEN=...`: optional Hugging Face bearer token if needed.
+- You can also pre-stage manually: `bash scripts/stage-compact-strata.sh` (auto-reads `MODEL_DIR` from `.env`, or pass a path as `$1`).
 
 Common overrides:
 - **Higher quality (`Ultra.strata`, 47.2 GiB):** set `STRATA_PACK=NemoChonk-Nano-95B-A7B-Ultra.strata`, `NCX_RAM_GIB=44`, and `HOST_MEMORY_LIMIT=72g` in `.env` (pins all 42.2 GiB of Ultra experts in RAM).
@@ -64,7 +71,6 @@ Common overrides:
 ### Option B: `sm86` + Official MXFP4 Safetensors
 
 ```sh
-bash scripts/stage-model.sh /path/to/NemoChonk-Nano-95B-A7B-Preview
 ENGINE_BACKEND=sm86 MODEL_DIR=/path/to/NemoChonk-Nano-95B-A7B-Preview \
   HOST_MEMORY_LIMIT=88g CONTEXT_TOKENS=16384 \
   docker compose up -d --build
@@ -120,7 +126,7 @@ MODEL_DIR=/mnt/g/nemochonk-strata-3090-model bash scripts/profile-experts.sh /mn
 # Then set EXPERT_PROFILE=expert_profile.txt in .env
 ```
 
-`scripts/stage-compact-strata.sh` verifies SHA-256 digests for all 7 Compact `.strata` + tokenizer files (`Compact.strata`, `DMTP5.strata`, `Vision.strata`, `tekken.json`, `tokenizer.json`, `chat_template.jinja`, `generation_config.json`). `scripts/stage-model.sh` verifies each official Mistral weight shard and the Pixtral projector before publishing its final filename. Both scripts can be re-run to resume. [Official checkpoint](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview/tree/8b1fcd46eae2d962c3ccdab0d1dc929990ac2a07) · [Pixtral projector](https://huggingface.co/ggml-org/NemoChonk-Nano-95B-A7B-Preview-GGUF/tree/f3fb9c7ea5b4f026692ac12c81666e7692a6ed2b)
+`scripts/stage-compact-strata.sh` verifies pinned byte sizes and SHA-256 digests from Strata 0.2.35 (`d3b31049`) for `Compact.strata` or `Ultra.strata`, `DMTP5.strata`, `Vision.strata`, and the 4 tokenizer files (`tekken.json`, `tokenizer.json`, `chat_template.jinja`, `generation_config.json`). `scripts/stage-model.sh` verifies each official Mistral weight shard and the Pixtral projector before publishing its final filename. Both scripts resume partial downloads and can be run either automatically via the `stage` compose service or directly on the host. [Official checkpoint](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview/tree/8b1fcd46eae2d962c3ccdab0d1dc929990ac2a07) · [Pixtral projector](https://huggingface.co/ggml-org/NemoChonk-Nano-95B-A7B-Preview-GGUF/tree/f3fb9c7ea5b4f026692ac12c81666e7692a6ed2b)
 
 ## Engine checks and A/B benchmarks (run with healthy RTX 3090)
 

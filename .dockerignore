@@ -2,6 +2,10 @@
 !Dockerfile
 !docker/
 !docker/serve.py
+!docker/stage.sh
+!scripts/
+!scripts/stage-compact-strata.sh
+!scripts/stage-model.sh
 !patches/
 !patches/*.patch
 !patches-ncx/
