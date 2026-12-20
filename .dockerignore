@@ -1,0 +1,6 @@
+*
+!Dockerfile
+!patches/
+!patches/*.patch
+!tests/
+!tests/lowbit.cu

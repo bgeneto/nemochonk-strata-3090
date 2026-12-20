@@ -1,0 +1,49 @@
+name: nemochonk-strata-3090
+services:
+  benchmark:
+    build:
+      context: .
+      args:
+        BUILD_JOBS: ${BUILD_JOBS:-1}
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              device_ids: ["${GPU_DEVICE_ID:-0}"]
+              capabilities: [gpu]
+    volumes:
+      - type: bind
+        source: ${MODEL_DIR:?Set MODEL_DIR to the official checkpoint directory}
+        target: /model
+        read_only: true
+        bind:
+          create_host_path: false
+    command:
+      - --model
+      - /model
+      - --placement
+      - split
+      - --split-fast
+      - --freeze-cache
+      - --dense-quant
+      - ${DENSE_QUANT:-q6trunk}
+      - --ctx
+      - ${CONTEXT_TOKENS:-4096}
+      - --chunk
+      - ${PREFILL_CHUNK:-128}
+      - --vram-reserve-gb
+      - ${VRAM_RESERVE_GIB:-1.25}
+      - --cpu-threads
+      - ${CPU_THREADS:-12}
+      - --mtp
+      - ${MTP:-0}
+      - --mtp-depth
+      - ${MTP_DEPTH:-3}
+      - --bench
+      - --pp
+      - ${BENCH_PROMPT_TOKENS:-512}
+      - --tg
+      - ${BENCH_GENERATED_TOKENS:-128}
+      - --repeats
+      - ${BENCH_REPEATS:-3}
