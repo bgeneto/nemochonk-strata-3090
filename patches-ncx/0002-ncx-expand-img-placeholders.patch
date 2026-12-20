@@ -1,0 +1,45 @@
+--- a/engine/src/nemochonk/ncx/ncx_serve.inc
++++ b/engine/src/nemochonk/ncx/ncx_serve.inc
+@@ -240,6 +240,7 @@
+             // vision: every image -> merged-grid embeddings, concatenated in the order of the [IMG] (id 10) placeholders of the prompt
+             if (!vis) { std::printf("ERR images_not_enabled (start with --vision PACK)\n"); std::fflush(stdout); continue; }
+             std::vector<uint16_t> all;
++            std::vector<std::pair<int, int>> grids;
+             size_t total = 0;
+             bool bad = false;
+             for (auto& pth : image_paths) {
+@@ -252,12 +253,34 @@
+                     bad = true;
+                     break;
+                 }
++                grids.emplace_back(gh, gw);
+                 total += (size_t)gh * (size_t)gw;
+                 all.insert(all.end(), emb.begin(), emb.end());
+             }
+             if (bad) { std::fflush(stdout); continue; }
+             size_t n10 = 0;
+             for (int t : ids) n10 += (t == 10);
++            if (n10 != total && n10 == grids.size()) {
++                // serve's chat_template.jinja emits one [IMG] (id 10) placeholder per image; expand each to the mistral_common grid layout
++                std::vector<int> expanded;
++                expanded.reserve(ids.size() + total + grids.size() * 8);
++                size_t k = 0;
++                for (size_t i = 0; i < ids.size(); ++i) {
++                    if (ids[i] == 10 && k < grids.size()) {
++                        std::vector<int> img_ids, emb_row;
++                        ncx_vision_image_tokens(grids[k].first, grids[k].second, img_ids, emb_row);
++                        if (i + 1 < ids.size() && ids[i + 1] == 13 && !img_ids.empty() && img_ids.back() == 13) img_ids.pop_back();
++                        expanded.insert(expanded.end(), img_ids.begin(), img_ids.end());
++                        ++k;
++                    } else {
++                        expanded.push_back(ids[i]);
++                    }
++                }
++                ids.swap(expanded);
++                n10 = 0;
++                for (int t : ids) n10 += (t == 10);
++                if ((int)ids.size() >= e.max_ctx) { std::printf("ERR prompt_exceeds_ctx\n"); std::fflush(stdout); continue; }
++            }
+             if (n10 != total) { std::printf("ERR image_token_count %zu placeholders vs %zu image tokens\n", n10, total); std::fflush(stdout); continue; }
+             e.img_emb.swap(all);
+             e.img_count = total;

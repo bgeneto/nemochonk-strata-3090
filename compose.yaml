@@ -16,10 +16,21 @@ services:
       timeout: 5s
       retries: 3
     environment:
+      ENGINE_BACKEND: ${ENGINE_BACKEND:-sm86}
       STRATA_API_KEY: ${API_KEY:-}
       MODEL_ALIAS: ${MODEL_ALIAS:-nemochonk-nano-95b-a7b}
       MMPROJ_FILE: ${MMPROJ_FILE-mmproj-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf}
       DENSE_QUANT: ${DENSE_QUANT:-hybrid}
+      TRUNK_QUANT: ${TRUNK_QUANT:-hybrid}
+      STRATA_PACK: ${STRATA_PACK:-NemoChonk-Nano-95B-A7B-Compact.strata}
+      DMTP5_FILE: ${DMTP5_FILE-NemoChonk-Nano-95B-A7B-DMTP5.strata}
+      VISION_PACK: ${VISION_PACK-NemoChonk-Nano-95B-A7B-Vision.strata}
+      VISION_MODE: ${VISION_MODE:-cpu}
+      NCX_RAM_GIB: ${NCX_RAM_GIB:-18}
+      NCX_CPU_EXPERTS: ${NCX_CPU_EXPERTS:-auto}
+      VRAM_RESERVE_MIB: ${VRAM_RESERVE_MIB:-512}
+      NCX_SPEC: ${NCX_SPEC:-1}
+      PREFIX_CACHE: ${PREFIX_CACHE:-1}
       CONTEXT_TOKENS: ${CONTEXT_TOKENS:-8192}
       PREFILL_CHUNK: ${PREFILL_CHUNK:-256}
       HOST_EXPERT_MODE: ${HOST_EXPERT_MODE:-mmap}
@@ -49,7 +60,7 @@ services:
               capabilities: [gpu]
     volumes:
       - type: bind
-        source: ${MODEL_DIR:?Set MODEL_DIR to the official checkpoint directory}
+        source: ${MODEL_DIR:?Set MODEL_DIR to the model checkpoint or .strata directory}
         target: /model
         read_only: true
         bind:

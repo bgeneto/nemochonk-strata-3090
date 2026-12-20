@@ -1,4 +1,4 @@
-"""Launch the pinned Strata HTTP server with the SM86 NemoChonk worker."""
+"""Launch the pinned Strata HTTP server with either SM86 MXFP4 or Strata 0.2.35 ncx (.strata) backend."""
 
 import json
 import os
@@ -9,14 +9,15 @@ from pathlib import Path
 
 MODEL = Path("/model")
 TERMINAL = Path("/opt/strata/terminal")
-ENGINE = "/usr/local/bin/strata-nemochonk"
+SM86_ENGINE = "/usr/local/bin/strata-nemochonk"
+NCX_ENGINE = "/usr/local/bin/strata-nemochonk-ncx"
 
 
 def _env_bool(key: str, default: str) -> bool:
     return os.environ.get(key, default).strip().lower() in ("1", "true", "yes", "on")
 
 
-def engine_arguments():
+def sm86_arguments():
     host_mode = os.environ.get("HOST_EXPERT_MODE", "mmap").strip()
     freeze = _env_bool("FREEZE_CACHE", "1")
     mtp_enabled = _env_bool("MTP", "1")
@@ -80,30 +81,96 @@ def engine_arguments():
     return args
 
 
+def _resolve_model_file(env_key: str, default_name: str, required: bool = False) -> str | None:
+    name = os.environ.get(env_key, default_name).strip()
+    if not name:
+        return None
+    path = Path(name)
+    if not path.is_absolute():
+        path = MODEL / path
+    if not path.is_file():
+        if required:
+            raise SystemExit(f"Required file for {env_key} not found at {path}.")
+        return None
+    return str(path)
+
+
+def ncx_arguments():
+    pack = _resolve_model_file("STRATA_PACK", "NemoChonk-Nano-95B-A7B-Compact.strata", required=True)
+    ram_gib = os.environ.get("NCX_RAM_GIB", "18").strip()
+    args = [
+        "--model", pack,
+        "--trunk-quant", os.environ.get("TRUNK_QUANT", "hybrid").strip(),
+        "--ctx", os.environ.get("CONTEXT_TOKENS", "32768").strip(),
+        "--ram-gib", ram_gib,
+        "--vram-reserve-mib", os.environ.get("VRAM_RESERVE_MIB", "512").strip(),
+        "--prefix-cache", "1" if _env_bool("PREFIX_CACHE", "1") else "0",
+        "--spec", "1" if _env_bool("NCX_SPEC", "1") else "0",
+    ]
+    cpu_experts = os.environ.get("NCX_CPU_EXPERTS", "auto").strip()
+    if cpu_experts and cpu_experts.lower() != "auto":
+        args.extend(("--cpu-experts", cpu_experts))
+    if dmtp := _resolve_model_file("DMTP5_FILE", "NemoChonk-Nano-95B-A7B-DMTP5.strata"):
+        args.extend(("--dmtp5", dmtp))
+    return args
+
+
 def main():
-    args = engine_arguments()
-    if sys.argv[1:] and sys.argv[1] == "--bench":
-        os.execv(ENGINE, [ENGINE, *args, *sys.argv[1:]])
-    if sys.argv[1:]:
-        raise SystemExit("Unexpected arguments. Use --bench for an explicit benchmark run.")
+    backend = os.environ.get("ENGINE_BACKEND", "sm86").strip().lower()
+    extra_config = {}
+    if backend == "ncx":
+        engine = NCX_ENGINE
+        args = ncx_arguments()
+        if sys.argv[1:] and sys.argv[1] in ("run", "s5check", "spec2", "--bench"):
+            sub = "run" if sys.argv[1] == "--bench" else sys.argv[1]
+            os.execv(engine, [engine, sub, *args, *sys.argv[2:]])
+        if sys.argv[1:]:
+            raise SystemExit("Unexpected arguments for ncx backend. Use run/s5check/spec2.")
+        os.environ.setdefault("NCX_ELASTIC_KV", "1")
+        ram_gib = os.environ.get("NCX_RAM_GIB", "18").strip()
+        extra_config["user_args"] = ["--ram-gib", ram_gib]
+        if dmtp := _resolve_model_file("DMTP5_FILE", "NemoChonk-Nano-95B-A7B-DMTP5.strata"):
+            extra_config["nemochonk_dmtp5"] = dmtp
+        if vision := _resolve_model_file("VISION_PACK", "NemoChonk-Nano-95B-A7B-Vision.strata"):
+            mode = os.environ.get("VISION_MODE", "cpu").strip().lower()
+            args.extend(("--vision", vision, "--vision-mode", mode))
+            extra_config["nemochonk_vision"] = vision
+            if mode in ("cpu", "gpu"):
+                extra_config["nemochonk_vision_device"] = mode
+            if mode == "cpu":
+                extra_config["nemochonk_vision_ram_gib"] = 3.5
+        runtime = Path(tempfile.mkdtemp(prefix="nemochonk-ncx-"))
+        tokenizer = str(runtime / "tokenizer")
+    elif backend == "sm86":
+        engine = SM86_ENGINE
+        args = sm86_arguments()
+        if sys.argv[1:] and sys.argv[1] == "--bench":
+            os.execv(engine, [engine, *args, *sys.argv[1:]])
+        if sys.argv[1:]:
+            raise SystemExit("Unexpected arguments. Use --bench for an explicit benchmark run.")
+        projector = os.environ.get("MMPROJ_FILE", "mmproj-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf")
+        if projector:
+            path = MODEL / projector
+            if not path.resolve().is_relative_to(MODEL) or not path.is_file():
+                raise SystemExit(
+                    f"Pixtral projector is missing at {path}. Put it in MODEL_DIR or set MMPROJ_FILE to an empty string for text-only use."
+                )
+            args.extend(("--mmproj", str(path)))
+        runtime = Path(tempfile.mkdtemp(prefix="nemochonk-"))
+        tokenizer = str(runtime / "tokenizer")
+    else:
+        raise SystemExit(f"Unknown ENGINE_BACKEND '{backend}' (expected sm86 or ncx).")
 
-    projector = os.environ.get("MMPROJ_FILE", "mmproj-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf")
-    if projector:
-        path = MODEL / projector
-        if not path.resolve().is_relative_to(MODEL) or not path.is_file():
-            raise SystemExit(f"Pixtral projector is missing at {path}. Put it in MODEL_DIR or set MMPROJ_FILE to an empty string for text-only use.")
-        args.extend(("--mmproj", str(path)))
-
-    runtime = Path(tempfile.mkdtemp(prefix="nemochonk-"))
     config_path = runtime / "config.json"
     config = {
         "arch": "nemochonk",
-        "exe": ENGINE,
+        "exe": engine,
         "args": args,
         "cwd": str(TERMINAL),
         "model_name": os.environ.get("MODEL_ALIAS", "nemochonk-nano-95b-a7b"),
-        "tokenizer": str(runtime / "tokenizer"),
+        "tokenizer": tokenizer,
         "reasoning_effort": os.environ.get("REASONING_EFFORT", "low"),
+        **extra_config,
     }
     config_path.write_text(json.dumps(config), encoding="utf-8")
     if not os.environ.get("STRATA_API_KEY", "").strip():

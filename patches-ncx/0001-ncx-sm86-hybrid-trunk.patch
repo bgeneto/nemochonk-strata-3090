@@ -1,0 +1,269 @@
+diff --git a/engine/src/nemochonk/ncx/ncx_main.cu b/engine/src/nemochonk/ncx/ncx_main.cu
+index 7096034..23600ea 100644
+--- a/engine/src/nemochonk/ncx/ncx_main.cu
++++ b/engine/src/nemochonk/ncx/ncx_main.cu
+@@ -20,6 +20,7 @@
+ #include "ncx_peer.hpp"
+ #include "ncx_vision.hpp"
+ #include "nc_pdl.cuh"
++#include "nc_dense_lowbit_sm86.cuh"
+ 
+ #ifndef NCX_VERSION
+ #define NCX_VERSION "0.2.35-ncx"
+@@ -146,12 +147,14 @@ constexpr int GDP_FUSED = DQ + DK + DV + DG + DD + DB;  // 18528
+ constexpr int ATT_HEADS = 16, ATT_HD = 256, IDX_HEADS = 4, IDX_HD = 128, DSA_TOPK = 2048, IDX_TILE = 32;
+ constexpr float EPS = 1e-5f, DSA_EPS = 1e-6f, CLAMP = 16.0f, MAX_FORGET = 0.1f, ROUTED_SCALE = 3.16f;
+ 
+-// A trunk linear [N,K]: int8 + per-64 float scale (S8_K re-laid out on the GPU) or plain BF16
++// A trunk linear [N,K]: int8 + per-64 float scale (S8_K), SM86 packed Q4_H64/Q6_B32, or plain BF16
+ struct QLin {
+     int N = 0, K = 0;
+     bool fwht = false;
++    int low_bits = 0;          // 0 = S8_K or BF16, 4 = Q4_H64, 6 = Q6_B32
+     int8_t* q = nullptr;
+     float* sc = nullptr;
++    __half* low_sc = nullptr;
+     bf16* bf = nullptr;
+ };
+ 
+@@ -245,6 +248,10 @@ struct Engine {
+     double vram_cap_gib = 0;        // 0 = whole GPU
+     double ram_gib = -1;            // pinned host budget for cold experts, <0 = auto
+     float* d_xh = nullptr;          // [8, 12288] activation scratch for the int8 GEMV
++    int8_t* d_low_act = nullptr;    // [4 * 12288 * 9/8] activation scratch for SM86 Q4/Q6 kernels
++    std::string trunk_quant = "s8"; // s8 | q4trunk | hybrid (q4q6) | q4all
++    int low_count = 0;
++    size_t low_bytes_saved = 0;
+     bf16* d_wscratch = nullptr;     // dequant scratch for M > 8
+     size_t wscratch_elems = 0;
+     float* d_lm_tmp = nullptr;      // HIP: [Tmax, 32768] logits tile of the sliced head GEMM
+@@ -620,7 +627,25 @@ struct Engine {
+         return d;
+     }
+ 
+-    // trunk linear: S8_K -> int8 + scales on the GPU (no BF16 expansion), anything else -> BF16
++    int target_low_bits(const std::string& name, int64_t N, int64_t K) const {
++        if (trunk_quant == "s8" || K <= 0 || N <= 0 || (K % 64) != 0 || K > 12288 ||
++            N * K > (int64_t)INT32_MAX - 512)
++            return 0;
++        if (name == "output.weight") {
++            if (trunk_quant == "hybrid" || trunk_quant == "q4q6") return 6;
++            if (trunk_quant == "q4all") return 4;
++            return 0;
++        }
++        if (name.rfind("layers.", 0) != 0) return 0;
++        if (name.find("attention.w_gdp_in.weight") != std::string::npos) return 4;
++        if (name.find("attention.wo.weight") != std::string::npos && K == DG) return 4;
++        if (name.find(".shared_experts.") != std::string::npos ||
++            name.find(".ffn.ffn.") != std::string::npos)
++            return 4;
++        return 0;
++    }
++
++    // trunk linear: S8_K -> SM86 Q4_H64/Q6_B32 (when selected) or int8 + scales, anything else -> BF16
+     QLin up_q(const std::string& name, int64_t N, int64_t K) {
+         const ncx::Tensor* t = need(name);
+         QLin w;
+@@ -634,6 +659,42 @@ struct Engine {
+             std::fprintf(stderr, "tensor %s: bad shape for the int8 path\n", name.c_str());
+             std::exit(3);
+         }
++        const int lbits = target_low_bits(name, N, K);
++        if (lbits == 4 || lbits == 6) {
++            const size_t n = (size_t)N * (size_t)K;
++            int8_t* tmp_q = nullptr;
++            float* tmp_sc = nullptr;
++            bf16* tmp_bf = nullptr;
++            CK(cudaMalloc(&tmp_q, n));
++            CK(cudaMalloc(&tmp_sc, n / 64 * sizeof(float)));
++            CK(cudaMalloc(&tmp_bf, n * sizeof(bf16)));
++            ensure_stage(t->bytes);
++            CK(cudaMemcpy(d_stage, P->ptr(*t), t->bytes, cudaMemcpyHostToDevice));
++            ncx::launch_relayout_s8(d_stage, n / 256, tmp_q, tmp_sc, st);
++            ncx::launch_dequant_q8(tmp_q, tmp_sc, (int)N, (int)K, t->fwht, tmp_bf, st);
++            const size_t qbytes = n * (size_t)lbits / 8;
++            w.low_bits = lbits;
++            w.fwht = false;
++            w.q = dalloc<int8_t>(qbytes, &bytes_trunk);
++            w.low_sc = dalloc<__half>(n / 32, &bytes_trunk);
++            if (!d_low_act) d_low_act = dalloc<int8_t>(4 * 12288 * 9 / 8, &bytes_trunk);
++            if (lbits == 4)
++                sm86::nc_dense_pack_sm86(tmp_bf, sm86::Q4_H64::from(w.q, w.low_sc, n), (int)n, st);
++            else
++                sm86::nc_dense_pack_sm86(tmp_bf, sm86::Q6_B32::from(w.q, w.low_sc, n), (int)n, st);
++            CK(cudaGetLastError());
++            CK(cudaStreamSynchronize(st));
++            cudaFree(tmp_bf);
++            cudaFree(tmp_sc);
++            cudaFree(tmp_q);
++            const size_t s8_bytes = n + n / 64 * sizeof(float);
++            const size_t low_bytes = qbytes + n / 32 * sizeof(__half);
++            if (s8_bytes > low_bytes) low_bytes_saved += s8_bytes - low_bytes;
++            ++low_count;
++            if (name.find("layers.") == 0 || name == "output.weight")
++                wscratch_elems = std::max(wscratch_elems, name == "output.weight" ? (size_t)0 : n);
++            return w;
++        }
+         w.fwht = t->fwht;
+         w.q = dalloc<int8_t>((size_t)(N * K), &bytes_trunk);
+         w.sc = dalloc<float>((size_t)(N * K / 64), &bytes_trunk);
+@@ -674,9 +735,53 @@ struct Engine {
+         return true;
+ #endif
+     }
++    template <int Bits, typename OutT>
++    void run_lowbit(const QLin& w, const bf16* x, int M, OutT* y) {
++        const size_t n = (size_t)w.N * (size_t)w.K;
++        auto weight = sm86::dense::Packed<Bits>::from(w.q, w.low_sc, n);
++        if (M <= 8) {
++            for (int m0 = 0; m0 < M; m0 += 4) {
++                const int mm = std::min(4, M - m0);
++                sm86::nc_dense_lowbit_sm86<Bits>(x + (size_t)m0 * w.K, weight, d_low_act,
++                                                 y + (size_t)m0 * w.N, w.N, w.K, mm, st);
++            }
++            return;
++        }
++        if (w.N <= 32768) {
++            sm86::nc_dense_expand_sm86<Bits>(weight, d_wscratch, (int)n, st);
++            if constexpr (std::is_same_v<OutT, float>)
++                nc_bf16_linear_f32(cb, x, d_wscratch, y, M, w.N, w.K, st);
++            else
++                nc_bf16_linear(cb, x, d_wscratch, y, M, w.N, w.K, st);
++            return;
++        }
++        if constexpr (std::is_same_v<OutT, float>) {
++            constexpr int NCH = 32768;
++            constexpr int MCH = 32;
++            if (!d_lm_scratch) CK(cudaMalloc(&d_lm_scratch, (size_t)NCH * (size_t)w.K * 2));
++            if (!d_lm_tmp) CK(cudaMalloc(&d_lm_tmp, (size_t)MCH * NCH * 4));
++            for (int n0 = 0; n0 < w.N; n0 += NCH) {
++                const int nn = std::min(NCH, w.N - n0);
++                const size_t tile_n = (size_t)nn * (size_t)w.K;
++                auto tile_w = sm86::dense::Packed<Bits>::from(
++                    w.q + (size_t)n0 * (size_t)w.K * Bits / 8,
++                    w.low_sc + (size_t)n0 * (size_t)w.K / 32, tile_n);
++                sm86::nc_dense_expand_sm86<Bits>(tile_w, d_lm_scratch, (int)tile_n, st);
++                for (int m0 = 0; m0 < M; m0 += MCH) {
++                    const int mm = std::min(MCH, M - m0);
++                    nc_bf16_linear_f32(cb, x + (size_t)m0 * w.K, d_lm_scratch, d_lm_tmp, mm, nn, w.K, st);
++                    CK(cudaMemcpy2DAsync(y + (size_t)m0 * w.N + n0, (size_t)w.N * 4,
++                                         d_lm_tmp, (size_t)nn * 4, (size_t)nn * 4, (size_t)mm,
++                                         cudaMemcpyDeviceToDevice, st));
++                }
++            }
++        }
++    }
+     // y[M,N] (bf16) = W x[M,K]
+     void qlin(const QLin& w, const bf16* x, int M, bf16* y) {
+         if (w.bf) { nc_bf16_linear(cb, x, w.bf, y, M, w.N, w.K, st); return; }
++        if (w.low_bits == 4) { run_lowbit<4>(w, x, M, y); return; }
++        if (w.low_bits == 6) { run_lowbit<6>(w, x, M, y); return; }
+         if (use_pp && M >= 32 && ncx::pp_trunk_ready(M, w.K)) { ncx::launch_pp_gemm_bf16(w.q, w.sc, x, M, w.N, w.K, w.fwht, false, CLAMP, y, st); return; }
+         if (M <= 8 && ncx::gemv_dm_supported(w.K)) { ncx::launch_gemv_dm_bf16(w.q, w.sc, x, M, w.N, w.K, w.fwht, false, CLAMP, y, st); return; }
+         if (M == 1 && use_fused && ncx::gemv_fused_supported(w.K)) { ncx::launch_gemv_q8f_bf16(w.q, w.sc, x, w.N, w.K, w.fwht, false, CLAMP, y, st); return; }
+@@ -694,6 +799,11 @@ struct Engine {
+     }
+     // y = W relu2(x): the activation of the shared / dense expert middle layer fused into the GEMV when possible
+     void qlin_act(const QLin& w, bf16* x, int M, bf16* y) {
++        if (w.low_bits) {
++            nc_clamped_relu2_inplace(x, (int64_t)M * w.K, CLAMP, st);
++            qlin(w, x, M, y);
++            return;
++        }
+         if (!w.bf && use_pp && M >= 32 && ncx::pp_trunk_ready(M, w.K)) { ncx::launch_pp_gemm_bf16(w.q, w.sc, x, M, w.N, w.K, w.fwht, true, CLAMP, y, st); return; }
+         if (!w.bf && M <= 8 && ncx::gemv_dm_supported(w.K)) { ncx::launch_gemv_dm_bf16(w.q, w.sc, x, M, w.N, w.K, w.fwht, true, CLAMP, y, st); return; }
+         if (!w.bf && M == 1 && use_fused && ncx::gemv_fused_supported(w.K)) { ncx::launch_gemv_q8f_bf16(w.q, w.sc, x, w.N, w.K, w.fwht, true, CLAMP, y, st); return; }
+@@ -721,7 +831,7 @@ struct Engine {
+     bool use_fuse2 = std::getenv("NCX_FUSE2") != nullptr && std::atoi(std::getenv("NCX_FUSE2")) != 0;  // fused route/up/epilogue kernels: off by default (tokens differ from the unfused path, gain < 1%)
+     bool fuse_decode_ok(int T) const { return T == 1 && use_fuse2 && !sub_cb && !peer && !acfg.trunk_dp; }
+     void qlin_write(const QLin& w, bf16* x, int T, bool act, const float* wp, const float* rp, bf16* ybuf, const bf16* extra) {
+-        if (!w.bf && fuse_decode_ok(T) && use_fused && ncx::gemv_fused_supported(w.K) && w.N == H) {
++        if (!w.bf && !w.low_bits && fuse_decode_ok(T) && use_fused && ncx::gemv_fused_supported(w.K) && w.N == H) {
+             ncx::WrArgs wr;
+             wr.streams = d_streams; wr.wp = wp; wr.rp = rp; wr.extra = extra; wr.mf = MAX_FORGET;
+             ncx::launch_gemv_q8f_write(w.q, w.sc, x, w.N, w.K, w.fwht, act, CLAMP, wr, st);
+@@ -734,6 +844,8 @@ struct Engine {
+     // y[M,N] (float) = W x[M,K]
+     void qlin_f32(const QLin& w, const bf16* x, int M, float* y) {
+         if (w.bf) { nc_bf16_linear_f32(cb, x, w.bf, y, M, w.N, w.K, st); return; }
++        if (w.low_bits == 4) { run_lowbit<4>(w, x, M, y); return; }
++        if (w.low_bits == 6) { run_lowbit<6>(w, x, M, y); return; }
+         if (M <= 8 && ncx::gemv_dm_supported(w.K)) { ncx::launch_gemv_dm_f32(w.q, w.sc, x, M, w.N, w.K, w.fwht, y, st); return; }
+         static const bool head_split = std::getenv("NCX_HEAD_SPLIT") != nullptr && std::atoi(std::getenv("NCX_HEAD_SPLIT")) != 0;
+         if (M == 1 && w.N >= 65536 && head_split) {  // sp-trunk: the LM head prepares x once (the fused kernel repeats the prologue in each of its 32768 blocks)
+@@ -785,7 +897,12 @@ struct Engine {
+         for (const auto& t : pack.tensors) {
+             if (t.name.rfind("sq.", 0) == 0 || t.name == "tok_embeddings.weight") continue;
+             const double n = (double)t.numel();
+-            if (t.code == ncx::C_S8_K) trunk += n * 17.0 / 16.0;
++            if (t.code == ncx::C_S8_K) {
++                const int lb = target_low_bits(t.name, t.rows(), t.cols());
++                if (lb == 4) trunk += n * 9.0 / 16.0;
++                else if (lb == 6) trunk += n * 13.0 / 16.0;
++                else trunk += n * 17.0 / 16.0;
++            }
+             else if (t.code == ncx::C_F32 && (t.name.find("read_logit") != std::string::npos || t.name.find("write_logit") != std::string::npos ||
+                                                t.name.find("retention_logit") != std::string::npos || t.name.find("A_log") != std::string::npos ||
+                                                t.name.find("dt_bias") != std::string::npos || t.name.find("router_biases") != std::string::npos))
+@@ -1073,7 +1190,10 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
+         }
+         {   // L2 warm-up ranges (sp-trunk)
+             auto addq = [&](const QLin& w) {
+-                if (w.q) { l.pf.emplace_back(w.q, (size_t)w.N * w.K); l.pf.emplace_back(w.sc, (size_t)w.N * w.K / 64 * 4); }
++                if (w.low_bits) {
++                    l.pf.emplace_back(w.q, (size_t)w.N * w.K * (size_t)w.low_bits / 8);
++                    l.pf.emplace_back(w.low_sc, (size_t)w.N * w.K / 32 * sizeof(__half));
++                } else if (w.q) { l.pf.emplace_back(w.q, (size_t)w.N * w.K); l.pf.emplace_back(w.sc, (size_t)w.N * w.K / 64 * 4); }
+                 else if (w.bf) l.pf.emplace_back(w.bf, (size_t)w.N * w.K * 2);
+             };
+             if (l.mixer == 1) { addq(l.gdp.w_in); addq(l.gdp.wo); }
+@@ -1094,7 +1214,9 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
+     }
+     pack.release_sec1();
+     double t1 = now_s();
+-    std::fprintf(stderr, "[ncx] trunk uploaded: %.2f GiB in %.1fs\n", bytes_trunk / 1073741824.0, t1 - t0);
++    std::fprintf(stderr, "[ncx] trunk uploaded: %.2f GiB in %.1fs (trunk_quant=%s, lowbit=%d, saved=%.2f GiB)\n",
++                 bytes_trunk / 1073741824.0, t1 - t0, trunk_quant.c_str(), low_count,
++                 low_bytes_saved / 1073741824.0);
+ 
+     // ---------------- scratch ----------------
+     alloc_row_scratch((size_t)Tmax);
+@@ -2593,7 +2715,7 @@ int main(int argc, char** argv) {
+ #if defined(STRATA_USE_HIP)
+     if (cmd == "vmmtest") return ncx_vmmtest();  // elastic KV buffers: independence + kernel write / read-back
+ #endif
+-    std::string model, ids_s, prompts, out, taps, teacher_dir, dmtp_path, vision_pack, vision_mode = "auto", image_path, ids_file;
++    std::string model, ids_s, prompts, out, taps, teacher_dir, dmtp_path, vision_pack, vision_mode = "auto", image_path, ids_file, trunk_quant_arg = "s8";
+     bool info_kv = false;
+     bool vision_gpu = false;
+     int gen = 0, max_prompts = 1 << 30, ctx = 8192, tmax = -1, first = 0;
+@@ -2637,6 +2759,13 @@ int main(int argc, char** argv) {
+         else if (a == "--peer-staged") peer_staged_arg = true;
+         else if (a == "--peer-share0") peer_share0_arg = std::atof(nx().c_str());
+         else if (a == "--vram-gib1") vram_cap1 = std::atof(nx().c_str());
++        else if (a == "--trunk-quant") trunk_quant_arg = nx();
++    }
++    if (trunk_quant_arg != "s8" && trunk_quant_arg != "q4trunk" && trunk_quant_arg != "hybrid" &&
++        trunk_quant_arg != "q4q6" && trunk_quant_arg != "q4all") {
++        std::fprintf(stderr, "ncx: unknown --trunk-quant '%s' (expected s8, q4trunk, hybrid, q4q6, q4all)\n",
++                     trunk_quant_arg.c_str());
++        return 2;
+     }
+     if (peer_dev_arg == -2) {  // --peer-auto: the next visible CUDA device (the primary is the first one CUDA lists = the fastest)
+         int nd = 0;
+@@ -2652,6 +2781,7 @@ int main(int argc, char** argv) {
+     if (cmd == "info") return cmd_info(model, info_kv);
+     if (cmd == "plan") {
+         Engine pe;
++        pe.trunk_quant = trunk_quant_arg;
+         std::string err;
+         if (!pe.pack.open(model, err)) { std::fprintf(stderr, "%s\n", err.c_str()); return 1; }
+         pe.max_ctx = ctx;
+@@ -2663,6 +2793,7 @@ int main(int argc, char** argv) {
+         return 0;
+     }
+     Engine e;
++    e.trunk_quant = trunk_quant_arg;
+     e.taps_dir = taps;
+     e.cpu_threads = cpu_experts_arg;
+     e.prof = std::getenv("NCX_PROF") != nullptr;

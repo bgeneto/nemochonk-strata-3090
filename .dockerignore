@@ -4,6 +4,8 @@
 !docker/serve.py
 !patches/
 !patches/*.patch
+!patches-ncx/
+!patches-ncx/*.patch
 !tests/
 !tests/lowbit.cu
 !tests/mmap_check.cpp
