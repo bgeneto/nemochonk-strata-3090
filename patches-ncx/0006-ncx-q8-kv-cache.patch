@@ -1,0 +1,280 @@
+diff --git a/engine/src/nemochonk/ncx/ncx_dmtp.inc b/engine/src/nemochonk/ncx/ncx_dmtp.inc
+index b34820e..94eddcc 100644
+--- a/engine/src/nemochonk/ncx/ncx_dmtp.inc
++++ b/engine/src/nemochonk/ncx/ncx_dmtp.inc
+@@ -42,8 +42,8 @@ bool Engine::load_dmtp(const std::string& path) {
+     d.kn_w = up_bf16(p + "attention.indexer.k_norm.weight", 1, IDX_HD);
+     d.kn_b = up_bf16(p + "attention.indexer.k_norm.bias", 1, IDX_HD);
+     d.idx_wp = up_bf16(p + "attention.indexer.weights_proj.weight", IDX_HEADS, H);
+-    d.kc = dalloc<bf16>((size_t)max_ctx * ATT_HD, &bytes_state);
+-    d.vc = dalloc<bf16>((size_t)max_ctx * ATT_HD, &bytes_state);
++    d.kc = dalloc<uint8_t>((size_t)max_ctx * kv_row_bytes(), &bytes_state);
++    d.vc = dalloc<uint8_t>((size_t)max_ctx * kv_row_bytes(), &bytes_state);
+     d.ikc = dalloc<bf16>((size_t)max_ctx * IDX_HD, &bytes_state);
+     l.ffn_norm = up_bf16(p + "ffn_norm.weight", 1, H);
+     l.sc_norm = up_bf16(p + "shortcut_moe_pre_norm.weight", 1, H);
+diff --git a/engine/src/nemochonk/ncx/ncx_main.cu b/engine/src/nemochonk/ncx/ncx_main.cu
+index 52dd1ff..b8be779 100644
+--- a/engine/src/nemochonk/ncx/ncx_main.cu
++++ b/engine/src/nemochonk/ncx/ncx_main.cu
+@@ -172,7 +172,8 @@ struct Dsa {
+     QLin wq, wo;
+     bf16 *wk = nullptr, *wv = nullptr, *idx_wk = nullptr, *idx_wq_b = nullptr, *idx_wp = nullptr;
+     bf16 *qn_w = nullptr, *qn_b = nullptr, *kn_w = nullptr, *kn_b = nullptr;
+-    bf16 *kc = nullptr, *vc = nullptr, *ikc = nullptr;
++    void *kc = nullptr, *vc = nullptr;
++    bf16 *ikc = nullptr;
+ };
+ struct Layer {
+     int lid = 0, mixer = 0 /*0 none,1 gdp,2 dsa*/, ffn = 0 /*0 none,1 dense,2 moe*/, moe_slot = -1;
+@@ -224,6 +225,8 @@ struct Engine {
+     ncx::Pack pack;
+     ncx::Pack* P = &pack;  // pack the up_* loaders read from (swapped to the DMTP5 pack while it loads)
+     int max_ctx = 8192, Tmax = 512;
++    NcKvType kv_type = NcKvType::BF16;
++    size_t kv_row_bytes() const { return kv_type == NcKvType::Q8_0 ? (size_t)(ATT_HD / 32) * 34 : (size_t)ATT_HD * 2; }
+     ncx::KvArena kv_arena;      // elastic KV (NCX_ELASTIC_KV=1): mapped as the context grows, unmapped by reset()
+     bool kv_elastic = false;
+     size_t kv_logged = 0;
+@@ -509,26 +512,29 @@ struct Engine {
+     bool elastic_kv = false;
+     size_t ekv_logged = 0;
+ #endif
+-    bf16* kv_alloc(size_t n, int per_token_elems, size_t* acct) {
++    void* kv_alloc_bytes(size_t n_bytes, size_t per_token_bytes, size_t* acct) {
+ #if defined(STRATA_USE_HIP)
+         if (elastic_kv) {
+             ncx::ElasticBuf b;
+-            if (b.reserve(0, n * sizeof(bf16))) {
+-                *acct += n * sizeof(bf16);
+-                ekv_bpt.push_back((size_t)per_token_elems * sizeof(bf16));
++            if (b.reserve(0, n_bytes)) {
++                *acct += n_bytes;
++                ekv_bpt.push_back(per_token_bytes);
+                 ekv.push_back(b);
+                 if (std::getenv("NCX_EKV_LOG")) std::fprintf(stderr, "[ekv] buffer %zu base %p reserved %zu\n", ekv.size() - 1, (void*)b.base(), b.reserved_bytes());
+-                return reinterpret_cast<bf16*>(b.base());
++                return b.base();
+             }
+             std::fprintf(stderr, "[ncx] elastic KV reserve failed, falling back to plain allocations\n");
+             elastic_kv = false;
+         }
+ #endif
+-        (void)per_token_elems;
+-        bf16* pk = dalloc<bf16>(n, acct);
+-        if (const char* kf = std::getenv("NCX_KV_FILL")) CK(cudaMemset(pk, std::atoi(kf), n * sizeof(bf16)));  // debug: poison / zero the plain KV like the elastic path does
++        (void)per_token_bytes;
++        void* pk = dalloc<uint8_t>(n_bytes, acct);
++        if (const char* kf = std::getenv("NCX_KV_FILL")) CK(cudaMemset(pk, std::atoi(kf), n_bytes));
+         return pk;
+     }
++    bf16* kv_alloc(size_t n, int per_token_elems, size_t* acct) {
++        return static_cast<bf16*>(kv_alloc_bytes(n * sizeof(bf16), (size_t)per_token_elems * sizeof(bf16), acct));
++    }
+     void kv_ensure(int upto) {
+ #if defined(STRATA_USE_HIP)
+         if (!elastic_kv) return;
+@@ -923,7 +929,7 @@ struct Engine {
+         }
+         if (want_hist) state += ngdp * (double)HIST_SLOTS * ((double)(DQ + DK + DV) * 3 * 2 + (double)GDP_HEADS * GDP_V * GDP_QK * 4);  // nc-fastmtp: verify-window state history
+         state += ngdp * ((double)(DQ + DK + DV) * 3 * 2 + (double)GDP_HEADS * GDP_V * GDP_QK * 4);
+-        if (!std::getenv("NCX_ELASTIC_KV")) state += ndsa * (double)max_ctx * (ATT_HD + ATT_HD + IDX_HD) * 2;  // elastic KV is mapped as the context grows
++        if (!std::getenv("NCX_ELASTIC_KV")) state += ndsa * (double)max_ctx * ((double)kv_row_bytes() * 2.0 + (double)IDX_HD * 2.0);  // elastic KV is mapped as the context grows
+         const double T = Tmax;
+         double sc = 0;
+         sc += T * R * H * 4 + T * 4;
+@@ -1155,13 +1161,13 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
+                 d.kn_b = up_bf16(p + "attention.indexer.k_norm.bias", 1, IDX_HD);
+                 d.idx_wp = up_bf16(p + "attention.indexer.weights_proj.weight", IDX_HEADS, H);
+                 if (kv_elastic) {
+-                    d.kc = (bf16*)kv_arena.add((size_t)ATT_HD * 2);
+-                    d.vc = (bf16*)kv_arena.add((size_t)ATT_HD * 2);
++                    d.kc = kv_arena.add(kv_row_bytes());
++                    d.vc = kv_arena.add(kv_row_bytes());
+                     d.ikc = (bf16*)kv_arena.add((size_t)IDX_HD * 2);
+                     if (!d.kc || !d.vc || !d.ikc) { std::fprintf(stderr, "elastic KV: address reservation failed\n"); return false; }
+                 } else {
+-                d.kc = kv_alloc((size_t)max_ctx * ATT_HD, ATT_HD, &bytes_state);
+-                d.vc = kv_alloc((size_t)max_ctx * ATT_HD, ATT_HD, &bytes_state);
++                d.kc = kv_alloc_bytes((size_t)max_ctx * kv_row_bytes(), kv_row_bytes(), &bytes_state);
++                d.vc = kv_alloc_bytes((size_t)max_ctx * kv_row_bytes(), kv_row_bytes(), &bytes_state);
+                 d.ikc = kv_alloc((size_t)max_ctx * IDX_HD, IDX_HD, &bytes_state);
+                 }
+             }
+@@ -2163,7 +2169,7 @@ void Engine::run_dsa(Dsa& d, int p0, int T, bool skip_wo) {
+     nc_bf16_linear(cb, d_normed, d.wk, d_dsa_k, T, ATT_HD, H, st);
+     nc_bf16_linear(cb, d_normed, d.wv, d_dsa_v, T, ATT_HD, H, st);
+     nc_bf16_linear(cb, d_normed, d.idx_wk, d_idx_k, T, IDX_HD, H, st);
+-    nc_kv_cache_append(d_dsa_k, d_dsa_v, d.kc, d.vc, p0, T, ATT_HD, st, NcKvType::BF16);
++    nc_kv_cache_append(d_dsa_k, d_dsa_v, d.kc, d.vc, p0, T, ATT_HD, st, kv_type);
+     nc_layernorm_bf16(d_idx_k, d.kn_w, d.kn_b, d_idx_kn, T, IDX_HD, DSA_EPS, st);
+     nc_idx_k_cache_append(d_idx_kn, d.ikc, p0, T, IDX_HD, st);
+     const int32_t* sparse = nullptr;
+@@ -2184,7 +2190,7 @@ void Engine::run_dsa(Dsa& d, int p0, int T, bool skip_wo) {
+     }
+     if (sub_cb) { sub_cb("dsa_q", d_dsa_q, (size_t)T * ATT_HEADS * ATT_HD * 2); sub_cb("idx_scoresW", d_idx_w, (size_t)T * IDX_HEADS * 2); if (sparse) { sub_cb("idx_topk", d_idx_topk, (size_t)T * DSA_TOPK * 4); } }
+     nc_mqa_attention(d_dsa_q, d.kc, d.vc, sparse, DSA_TOPK, d_dsa_o, d_split_o, d_split_ml, p0, T, ATT_HEADS, ATT_HD, st, nullptr,
+-                     NcKvType::BF16, nc_device_sm_version(0) >= 80);  // tiled cp.async+mma MQA prefill is sm_80+ only
++                     kv_type, nc_device_sm_version(0) >= 80);  // tiled cp.async+mma MQA prefill is sm_80+ only
+     if (sub_cb) sub_cb("dsa_o", d_dsa_o, (size_t)T * ATT_HEADS * ATT_HD * 2);
+     if (skip_wo) return;
+     qlin(d.wo, d_dsa_o, T, d_mixer);
+@@ -2472,13 +2478,13 @@ void Engine::forward(const int* ids, int T) {
+             if (f) { std::fwrite(h.data(), 4, h.size(), f); std::fclose(f); }
+             if (L[(size_t)i].mixer == 2) {  // KV rows of the DSA layers (debug: elastic vs plain KV)
+                 const Dsa& dd = L[(size_t)i].dsa;
+-                const struct { const bf16* p; int w; const char* n; } kvs[] = {{dd.kc, ATT_HD, "k"}, {dd.vc, ATT_HD, "v"}, {dd.ikc, IDX_HD, "ik"}};
++                const struct { const void* p; size_t rb; const char* n; } kvs[] = {{dd.kc, kv_row_bytes(), "k"}, {dd.vc, kv_row_bytes(), "v"}, {dd.ikc, (size_t)IDX_HD * 2, "ik"}};
+                 for (const auto& kv : kvs) {
+-                    std::vector<uint16_t> hk((size_t)nt * kv.w);
+-                    CK(cudaMemcpy(hk.data(), kv.p, hk.size() * 2, cudaMemcpyDeviceToHost));
++                    std::vector<uint8_t> hk((size_t)nt * kv.rb);
++                    CK(cudaMemcpy(hk.data(), kv.p, hk.size(), cudaMemcpyDeviceToHost));
+                     std::snprintf(fn, sizeof fn, "%s/kv_%02d_%s.bin", taps_dir.c_str(), bi, kv.n);
+                     FILE* g = std::fopen(fn, "wb");
+-                    if (g) { std::fwrite(hk.data(), 2, hk.size(), g); std::fclose(g); }
++                    if (g) { std::fwrite(hk.data(), 1, hk.size(), g); std::fclose(g); }
+                 }
+             }
+         }
+@@ -2682,6 +2688,84 @@ static int ncx_vmmtest() {
+ 
+ #include "ncx_pptest.inc"
+ 
++static int cmd_kvtest() {
++    const int MAX_POS = 32768 + 512;
++    const int HEADS = ATT_HEADS, HD = ATT_HD, TOPK = DSA_TOPK;
++    const size_t q8_rb = (size_t)(HD / 32) * 34;
++    const size_t bf_rb = (size_t)HD * 2;
++    std::mt19937_64 rng(31415926ULL);
++    std::normal_distribution<float> nd(0.0f, 0.6f);
++    std::vector<uint16_t> hk((size_t)MAX_POS * HD), hv((size_t)MAX_POS * HD), hq((size_t)512 * HEADS * HD);
++    for (auto& x : hk) x = __bfloat16_as_ushort(__float2bfloat16(nd(rng)));
++    for (auto& x : hv) x = __bfloat16_as_ushort(__float2bfloat16(nd(rng)));
++    for (auto& x : hq) x = __bfloat16_as_ushort(__float2bfloat16(nd(rng)));
++
++    bf16 *d_k = nullptr, *d_v = nullptr, *d_q = nullptr, *d_ob = nullptr, *d_oq = nullptr;
++    void *d_kc_b = nullptr, *d_vc_b = nullptr, *d_kc_q = nullptr, *d_vc_q = nullptr;
++    float *d_po = nullptr, *d_pml = nullptr;
++    int32_t* d_sp = nullptr;
++    CK(cudaMalloc(&d_k, (size_t)MAX_POS * bf_rb));
++    CK(cudaMalloc(&d_v, (size_t)MAX_POS * bf_rb));
++    CK(cudaMalloc(&d_q, (size_t)512 * HEADS * bf_rb));
++    CK(cudaMalloc(&d_ob, (size_t)512 * HEADS * bf_rb));
++    CK(cudaMalloc(&d_oq, (size_t)512 * HEADS * bf_rb));
++    CK(cudaMalloc(&d_kc_b, (size_t)MAX_POS * bf_rb));
++    CK(cudaMalloc(&d_vc_b, (size_t)MAX_POS * bf_rb));
++    CK(cudaMalloc(&d_kc_q, (size_t)MAX_POS * q8_rb));
++    CK(cudaMalloc(&d_vc_q, (size_t)MAX_POS * q8_rb));
++    CK(cudaMalloc(&d_po, (size_t)512 * HEADS * HD * 4));
++    CK(cudaMalloc(&d_pml, (size_t)512 * HEADS * 2 * 4));
++    CK(cudaMalloc(&d_sp, (size_t)512 * TOPK * 4));
++    CK(cudaMemcpy(d_k, hk.data(), hk.size() * 2, cudaMemcpyHostToDevice));
++    CK(cudaMemcpy(d_v, hv.data(), hv.size() * 2, cudaMemcpyHostToDevice));
++    CK(cudaMemcpy(d_q, hq.data(), hq.size() * 2, cudaMemcpyHostToDevice));
++
++    nc_kv_cache_append(d_k, d_v, d_kc_b, d_vc_b, 0, MAX_POS, HD, 0, NcKvType::BF16);
++    nc_kv_cache_append(d_k, d_v, d_kc_q, d_vc_q, 0, MAX_POS, HD, 0, NcKvType::Q8_0);
++    CK(cudaDeviceSynchronize());
++
++    bool ok_all = true;
++    const bool sm80 = nc_device_sm_version(0) >= 80;
++    for (int pos : {1024, 32768}) {
++        for (int T : {1, 4, 8, 512}) {
++            nc_kv_cache_append(d_k + (size_t)pos * HD, d_v + (size_t)pos * HD, d_kc_b, d_vc_b, pos, T, HD, 0, NcKvType::BF16);
++            nc_kv_cache_append(d_k + (size_t)pos * HD, d_v + (size_t)pos * HD, d_kc_q, d_vc_q, pos, T, HD, 0, NcKvType::Q8_0);
++            int32_t* sp_ptr = nullptr;
++            if (pos + T > TOPK) {
++                std::vector<int32_t> sp((size_t)T * TOPK);
++                for (int t = 0; t < T; ++t) {
++                    int lim = pos + t + 1;
++                    for (int k = 0; k < TOPK; ++k) sp[(size_t)t * TOPK + k] = (int32_t)(((int64_t)k * 17 + t * 31) % lim);
++                }
++                CK(cudaMemcpy(d_sp, sp.data(), sp.size() * 4, cudaMemcpyHostToDevice));
++                sp_ptr = d_sp;
++            }
++            nc_mqa_attention(d_q, d_kc_b, d_vc_b, sp_ptr, TOPK, d_ob, d_po, d_pml, pos, T, HEADS, HD, 0, nullptr, NcKvType::BF16, sm80);
++            nc_mqa_attention(d_q, d_kc_q, d_vc_q, sp_ptr, TOPK, d_oq, d_po, d_pml, pos, T, HEADS, HD, 0, nullptr, NcKvType::Q8_0, sm80);
++            CK(cudaDeviceSynchronize());
++            cudaError_t err = cudaGetLastError();
++            std::vector<uint16_t> ob((size_t)T * HEADS * HD), oq((size_t)T * HEADS * HD);
++            CK(cudaMemcpy(ob.data(), d_ob, ob.size() * 2, cudaMemcpyDeviceToHost));
++            CK(cudaMemcpy(oq.data(), d_oq, oq.size() * 2, cudaMemcpyDeviceToHost));
++            double dot = 0.0, nb = 0.0, nq = 0.0;
++            for (size_t i = 0; i < ob.size(); ++i) {
++                double a = __bfloat162float(__ushort_as_bfloat16(ob[i]));
++                double b = __bfloat162float(__ushort_as_bfloat16(oq[i]));
++                dot += a * b; nb += a * a; nq += b * b;
++            }
++            const double cos = (nb > 0 && nq > 0) ? dot / std::sqrt(nb * nq) : 0.0;
++            const bool ok = (err == cudaSuccess) && (cos >= 0.9995);
++            std::printf("kvtest pos=%5d T=%3d cos=%.6f err=%d %s\n", pos, T, cos, (int)err, ok ? "PASS" : "FAIL");
++            if (!ok) ok_all = false;
++        }
++    }
++    cudaFree(d_k); cudaFree(d_v); cudaFree(d_q); cudaFree(d_ob); cudaFree(d_oq);
++    cudaFree(d_kc_b); cudaFree(d_vc_b); cudaFree(d_kc_q); cudaFree(d_vc_q);
++    cudaFree(d_po); cudaFree(d_pml); cudaFree(d_sp);
++    std::printf("%s kvtest\n", ok_all ? "PASS" : "FAIL");
++    return ok_all ? 0 : 1;
++}
++
+ int main(int argc, char** argv) {
+     if (argc < 2) { std::fprintf(stderr, "usage: ncx s5check|run|golden|dumptaps --model PACK ...\n"); return 1; }
+     {   // host wake-up policy of the per-layer router sync (NCX_SCHED=auto|spin|yield|block; spin measured no faster on the 3090 box)
+@@ -2718,11 +2802,13 @@ int main(int argc, char** argv) {
+         for (int i = 2; i < argc; ++i) if (std::strcmp(argv[i], "--bench") == 0) bench = true;
+         return cmd_sampletest(bench);
+     }
++    if (cmd == "kvtest") return cmd_kvtest();  // Wave 3: BF16 vs Q8_0 DSA KV cache test (no model)
+     if (cmd == "gbench") return ncx::gemv_bench_main();  // trunk GEMV microbench (no model)
+ #if defined(STRATA_USE_HIP)
+     if (cmd == "vmmtest") return ncx_vmmtest();  // elastic KV buffers: independence + kernel write / read-back
+ #endif
+-    std::string model, ids_s, prompts, out, taps, teacher_dir, dmtp_path, vision_pack, vision_mode = "auto", image_path, ids_file, trunk_quant_arg = "s8";
++    std::string model, ids_s, prompts, out, taps, teacher_dir, dmtp_path, vision_pack, vision_mode = "auto", image_path, ids_file, trunk_quant_arg = "s8", kv_arg = "bf16";
++    if (const char* v = std::getenv("NCX_KV_TYPE")) if (v[0]) kv_arg = v;
+     bool info_kv = false;
+     bool vision_gpu = false;
+     int gen = 0, max_prompts = 1 << 30, ctx = 8192, tmax = -1, first = 0;
+@@ -2733,7 +2819,11 @@ int main(int argc, char** argv) {
+         std::string a = argv[i];
+         auto nx = [&]() { return std::string(i + 1 < argc ? argv[++i] : ""); };
+         if (a == "--model" || a == "--info") model = nx();
+-        else if (a == "--kv") info_kv = true;
++        else if (a == "--kv") {
++            if (cmd != "info" && i + 1 < argc && argv[i + 1][0] != '-') kv_arg = nx();
++            else info_kv = true;
++        }
++        else if (a == "--kv-type") kv_arg = nx();
+         else if (a == "--ids") ids_s = nx();
+         else if (a == "--gen") gen = std::atoi(nx().c_str());
+         else if (a == "--prompts") prompts = nx();
+@@ -2835,8 +2925,13 @@ int main(int argc, char** argv) {
+     }
+     if (const char* v = std::getenv("NCX_SPEC_SAMPLE")) g_spec_sample = std::atoi(v) != 0 ? 1 : 0;
+     if (const char* v = std::getenv("NCX_GPU_SAMPLE")) g_gpu_sample = std::atoi(v) != 0 ? 1 : 0;
++    if (kv_arg == "bf16" || kv_arg == "BF16") e.kv_type = NcKvType::BF16;
++    else if (kv_arg == "q8_0" || kv_arg == "Q8_0" || kv_arg == "q8") e.kv_type = NcKvType::Q8_0;
++    else { std::fprintf(stderr, "ncx: unknown --kv '%s' (expected bf16 or q8_0)\n", kv_arg.c_str()); return 1; }
++    std::fprintf(stderr, "[ncx] kv_type=%s (%zu B/tok/layer incl. bf16 ikc)\n",
++                 e.kv_type == NcKvType::Q8_0 ? "q8_0" : "bf16", e.kv_row_bytes() * 2 + (size_t)IDX_HD * 2);
+     if (!dmtp_path.empty()) {
+-        const double dmtp_kv_gib = (double)ctx * (double)(ATT_HD + ATT_HD + IDX_HD) * 2.0 / 1073741824.0;
++        const double dmtp_kv_gib = (double)ctx * (double)(e.kv_row_bytes() * 2 + (size_t)IDX_HD * 2) / 1073741824.0;
+         const double dmtp_tmax_gib = (double)tmax * 7.0 * (double)H * 2.0 / 1073741824.0;
+         e.mtp_gib_plan = 1.55 + dmtp_kv_gib + dmtp_tmax_gib;
+     }
+diff --git a/engine/src/nemochonk/ncx/ncx_spec2.inc b/engine/src/nemochonk/ncx/ncx_spec2.inc
+index 46a2bc6..ae3fbd1 100644
+--- a/engine/src/nemochonk/ncx/ncx_spec2.inc
++++ b/engine/src/nemochonk/ncx/ncx_spec2.inc
+@@ -488,7 +488,7 @@ static void mtp_kv_only(Engine& e, const int* tok, const bf16* hidden, int N) {
+     nc_bf16_linear(e.cb, e.d_normed, d.wk, e.d_dsa_k, N, ATT_HD, H, e.st);
+     nc_bf16_linear(e.cb, e.d_normed, d.wv, e.d_dsa_v, N, ATT_HD, H, e.st);
+     nc_bf16_linear(e.cb, e.d_normed, d.idx_wk, e.d_idx_k, N, IDX_HD, H, e.st);
+-    nc_kv_cache_append(e.d_dsa_k, e.d_dsa_v, d.kc, d.vc, m.mpos, N, ATT_HD, e.st, NcKvType::BF16);
++    nc_kv_cache_append(e.d_dsa_k, e.d_dsa_v, d.kc, d.vc, m.mpos, N, ATT_HD, e.st, e.kv_type);
+     nc_layernorm_bf16(e.d_idx_k, d.kn_w, d.kn_b, e.d_idx_kn, N, IDX_HD, DSA_EPS, e.st);
+     nc_idx_k_cache_append(e.d_idx_kn, d.ikc, m.mpos, N, IDX_HD, e.st);
+     m.mpos += N;
