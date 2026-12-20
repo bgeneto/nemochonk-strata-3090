@@ -1,0 +1,787 @@
+diff --git a/engine/src/nemochonk/ncx/ncx_main.cu b/engine/src/nemochonk/ncx/ncx_main.cu
+index cad984b..52dd1ff 100644
+--- a/engine/src/nemochonk/ncx/ncx_main.cu
++++ b/engine/src/nemochonk/ncx/ncx_main.cu
+@@ -2540,6 +2540,7 @@ void Engine::logits(int row0, int n) {
+ #include "ncx_fastmtp.inc"
+ #include "ncx_fastmtp_prof.inc"
+ #include "ncx_fastmtp_ident2.inc"
++#include "ncx_sampler.cuh"
+ #include "ncx_spec2.inc"
+ #include "ncx_spec2_cmd.inc"
+ #include "ncx_serve.inc"
+@@ -2712,6 +2713,11 @@ int main(int argc, char** argv) {
+     }
+     if (cmd == "pptest") return cmd_pptest();  // sp-pp-trunk: INT8 MMA trunk prefill GEMM unit test (no model)
+     if (cmd == "spectest") return cmd_spectest();  // Wave 1: lossless rejection sampling statistical test (no model)
++    if (cmd == "sampletest") {  // Wave 2: sort-free GPU sampler test + microbench (no model)
++        bool bench = false;
++        for (int i = 2; i < argc; ++i) if (std::strcmp(argv[i], "--bench") == 0) bench = true;
++        return cmd_sampletest(bench);
++    }
+     if (cmd == "gbench") return ncx::gemv_bench_main();  // trunk GEMV microbench (no model)
+ #if defined(STRATA_USE_HIP)
+     if (cmd == "vmmtest") return ncx_vmmtest();  // elastic KV buffers: independence + kernel write / read-back
+@@ -2753,6 +2759,7 @@ int main(int argc, char** argv) {
+         else if (a == "--predict") predict_arg = nx();
+         else if (a == "--spec") spec_arg = std::atoi(nx().c_str());
+         else if (a == "--spec-sample") g_spec_sample = std::atoi(nx().c_str()) != 0 ? 1 : 0;
++        else if (a == "--gpu-sample") g_gpu_sample = std::atoi(nx().c_str()) != 0 ? 1 : 0;
+         else if (a == "--no-mtp") no_mtp_arg = true;
+         else if (a == "--no-look") no_look_arg = true;
+         else if (a == "--no-pred") no_pred_arg = true;
+@@ -2827,6 +2834,7 @@ int main(int argc, char** argv) {
+         if (!vision_pack.empty() && vision_gpu) e.vision_gib_plan = 1.9;
+     }
+     if (const char* v = std::getenv("NCX_SPEC_SAMPLE")) g_spec_sample = std::atoi(v) != 0 ? 1 : 0;
++    if (const char* v = std::getenv("NCX_GPU_SAMPLE")) g_gpu_sample = std::atoi(v) != 0 ? 1 : 0;
+     if (!dmtp_path.empty()) {
+         const double dmtp_kv_gib = (double)ctx * (double)(ATT_HD + ATT_HD + IDX_HD) * 2.0 / 1073741824.0;
+         const double dmtp_tmax_gib = (double)tmax * 7.0 * (double)H * 2.0 / 1073741824.0;
+diff --git a/engine/src/nemochonk/ncx/ncx_sampler.cuh b/engine/src/nemochonk/ncx/ncx_sampler.cuh
+new file mode 100644
+index 0000000..d2c6ee7
+--- /dev/null
++++ b/engine/src/nemochonk/ncx/ncx_sampler.cuh
+@@ -0,0 +1,592 @@
++// ncx_sampler.cuh - Sort-free on-device CUDA sampler for Strata ncx (Wave 2).
++// Replaces 1.05 MiB/row D2H + CPU partial_sort(262144) with vectorized row-max,
++// min_p threshold / 256-bin order-preserving histogram compaction (<= 512 cands),
++// shared-memory bitonic sort, and double-precision softmax + top_k/min_p/top_p.
++#pragma once
++
++#include <cuda_runtime.h>
++#include <algorithm>
++#include <cmath>
++#include <cstdint>
++#include <cstdio>
++#include <cstring>
++#include <random>
++#include <vector>
++
++static int g_gpu_sample = 1;  // --gpu-sample 0|1 / NCX_GPU_SAMPLE
++static constexpr int NCX_SAMPLE_MAX_CAND = 512;
++
++struct NcxSampleRow {
++    int n;
++    int overflow;
++    int sampled_id;
++    int pad;
++    int ids[NCX_SAMPLE_MAX_CAND];
++    float probs[NCX_SAMPLE_MAX_CAND];
++};
++
++static __device__ __forceinline__ uint32_t ncx_f32_ord(float f) {
++    uint32_t u = __float_as_uint(f);
++    return (u & 0x80000000u) ? ~u : (u ^ 0x80000000u);
++}
++
++static __device__ __forceinline__ uint64_t ncx_splitmix64(uint64_t x) {
++    x += 0x9e3779b97f4a7c15ULL;
++    x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
++    x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
++    return x ^ (x >> 31);
++}
++
++static __device__ __forceinline__ double ncx_u01(uint64_t seed, uint64_t step, uint64_t row) {
++    uint64_t z = ncx_splitmix64(seed ^ (step * 0x9e3779b97f4a7c15ULL) ^ (row * 0xbf58476d1ce4e5b9ULL));
++    return (double)(z >> 11) * (1.0 / 9007199254740992.0);
++}
++
++// One CTA (512 threads) per row.
++static __global__ void k_ncx_sample_rows(
++    const float* __restrict__ logits,
++    int n_vocab,
++    float temp,
++    float top_p,
++    float min_p,
++    int top_k,
++    const int32_t* __restrict__ id_map,
++    int do_draw,
++    uint64_t seed,
++    uint64_t step,
++    NcxSampleRow* __restrict__ out) {
++    const int row = blockIdx.x;
++    const int tid = threadIdx.x;
++    const int NT = 512;
++    const float* lg = logits + (size_t)row * (size_t)n_vocab;
++    NcxSampleRow* dst = out + row;
++
++    __shared__ float s_red[32];
++    __shared__ float s_mx;
++    __shared__ int s_has_finite;
++    __shared__ uint32_t s_hist[256];
++    __shared__ uint32_t s_prefix_hi;
++    __shared__ uint32_t s_key_thr;
++    __shared__ int s_cnt;
++    __shared__ int s_ovf;
++    __shared__ float s_val[NCX_SAMPLE_MAX_CAND];
++    __shared__ int s_idx[NCX_SAMPLE_MAX_CAND];
++    __shared__ int s_sort_n;
++
++    // 1. Vectorized row max + finite guard
++    float lmx = -3.402823466e+38f;
++    int lfin = 0;
++    const bool aligned16 = (((uintptr_t)lg & 15) == 0);
++    const int n4 = aligned16 ? (n_vocab >> 2) : 0;
++    const float4* lg4 = reinterpret_cast<const float4*>(lg);
++    for (int i = tid; i < n4; i += NT) {
++        float4 v = lg4[i];
++        if (isfinite(v.x)) { lmx = lfin ? fmaxf(lmx, v.x) : v.x; lfin = 1; }
++        if (isfinite(v.y)) { lmx = lfin ? fmaxf(lmx, v.y) : v.y; lfin = 1; }
++        if (isfinite(v.z)) { lmx = lfin ? fmaxf(lmx, v.z) : v.z; lfin = 1; }
++        if (isfinite(v.w)) { lmx = lfin ? fmaxf(lmx, v.w) : v.w; lfin = 1; }
++    }
++    for (int i = n4 * 4 + tid; i < n_vocab; i += NT) {
++        float v = lg[i];
++        if (isfinite(v)) { lmx = lfin ? fmaxf(lmx, v) : v; lfin = 1; }
++    }
++    // Warp reduce (keep finite flag in sync)
++    for (int off = 16; off > 0; off >>= 1) {
++        float omx = __shfl_down_sync(0xffffffffu, lmx, off);
++        int ofn = __shfl_down_sync(0xffffffffu, lfin, off);
++        if (ofn) { lmx = lfin ? fmaxf(lmx, omx) : omx; lfin = 1; }
++    }
++    if ((tid & 31) == 0) {
++        s_red[tid >> 5] = lfin ? lmx : -3.402823466e+38f;
++        if (tid == 0) s_has_finite = 0;
++    }
++    __syncthreads();
++    if (lfin && (tid & 31) == 0) atomicOr(&s_has_finite, 1);
++    __syncthreads();
++    if (tid == 0) {
++        float mx = -3.402823466e+38f;
++        int any = 0;
++        for (int w = 0; w < (NT >> 5); ++w) {
++            float v = s_red[w];
++            if (v > -3.402823466e+38f || (s_has_finite && !any)) {
++                mx = any ? fmaxf(mx, v) : v;
++                any = 1;
++            }
++        }
++        s_mx = mx;
++        s_cnt = 0;
++        s_ovf = 0;
++    }
++    __syncthreads();
++
++    if (!s_has_finite || n_vocab <= 0) {
++        if (tid == 0) {
++            dst->n = 1;
++            dst->overflow = 0;
++            dst->sampled_id = id_map ? (int)id_map[0] : 0;
++            dst->pad = 0;
++            dst->ids[0] = dst->sampled_id;
++            dst->probs[0] = 1.0f;
++        }
++        return;
++    }
++
++    const float mx = s_mx;
++    const float t_safe = fmaxf(temp, 1e-6f);
++
++    // 2. Sort-free candidate compaction into s_val / s_idx (<= 512 items)
++    if (top_k > 0 && top_k <= NCX_SAMPLE_MAX_CAND && min_p <= 0.f) {
++        // Exact 4-round 256-bin radix threshold search on order-preserving uint32 key.
++        if (tid == 0) { s_prefix_hi = 0u; s_key_thr = 0u; }
++        __syncthreads();
++        const int target = top_k;
++        uint32_t prefix = 0u;
++        uint32_t mask = 0u;
++        int need = target;
++        bool early = false;
++        for (int round = 0; round < 4; ++round) {
++            const int shift = 24 - 8 * round;
++            if (tid < 256) s_hist[tid] = 0u;
++            __syncthreads();
++            for (int i = tid; i < n_vocab; i += NT) {
++                float v = lg[i];
++                if (!isfinite(v)) continue;
++                uint32_t k = ncx_f32_ord(v);
++                if (round > 0 && (k & mask) != prefix) continue;
++                atomicAdd(&s_hist[(k >> shift) & 255u], 1u);
++            }
++            __syncthreads();
++            if (tid == 0) {
++                int acc = 0;
++                uint32_t chosen = 0u;
++                for (int b = 255; b >= 0; --b) {
++                    int c = (int)s_hist[b];
++                    if (acc + c >= need) {
++                        chosen = (uint32_t)b;
++                        need -= acc;
++                        s_prefix_hi = prefix | (chosen << shift);
++                        // Early exit if this bin won't overflow 512 total
++                        if (acc + c <= NCX_SAMPLE_MAX_CAND && round < 3) {
++                            s_key_thr = s_prefix_hi;
++                            s_ovf = 2;  // signal early stop
++                        }
++                        break;
++                    }
++                    acc += c;
++                }
++            }
++            __syncthreads();
++            prefix = s_prefix_hi;
++            mask |= (0xffu << shift);
++            if (s_ovf == 2) { early = true; break; }
++            if (round == 3) {
++                if (tid == 0) s_key_thr = prefix;
++            }
++        }
++        if (tid == 0) { s_ovf = 0; s_cnt = 0; }
++        __syncthreads();
++        const uint32_t kthr = s_key_thr;
++        if (early) {
++            // Compact all keys >= kthr (guaranteed <= 512)
++            for (int i = tid; i < n_vocab; i += NT) {
++                float v = lg[i];
++                if (!isfinite(v)) continue;
++                if (ncx_f32_ord(v) >= kthr) {
++                    int p = atomicAdd(&s_cnt, 1);
++                    if (p < NCX_SAMPLE_MAX_CAND) { s_val[p] = v; s_idx[p] = i; }
++                }
++            }
++        } else {
++            // Exact threshold: first compact strictly greater (> kthr), guaranteed < target
++            for (int i = tid; i < n_vocab; i += NT) {
++                float v = lg[i];
++                if (!isfinite(v)) continue;
++                if (ncx_f32_ord(v) > kthr) {
++                    int p = atomicAdd(&s_cnt, 1);
++                    if (p < NCX_SAMPLE_MAX_CAND) { s_val[p] = v; s_idx[p] = i; }
++                }
++            }
++            __syncthreads();
++            // Fill remaining slots up to target with ties (== kthr)
++            for (int i = tid; i < n_vocab; i += NT) {
++                if (s_cnt >= target) break;
++                float v = lg[i];
++                if (!isfinite(v)) continue;
++                if (ncx_f32_ord(v) == kthr) {
++                    int p = atomicAdd(&s_cnt, 1);
++                    if (p < target && p < NCX_SAMPLE_MAX_CAND) { s_val[p] = v; s_idx[p] = i; }
++                }
++            }
++            __syncthreads();
++            if (tid == 0 && s_cnt > target) s_cnt = target;
++        }
++    } else {
++        // min_p fast path (or flat overflow guard when min_p <= 0 && top_k == 0)
++        const float thr = (min_p > 0.f) ? (mx + t_safe * logf(min_p) - 1e-4f)
++                                        : (mx + t_safe * logf(1e-6f));
++        for (int i = tid; i < n4; i += NT) {
++            float4 v = lg4[i];
++            int base = i * 4;
++            if (isfinite(v.x) && v.x >= thr) {
++                int p = atomicAdd(&s_cnt, 1);
++                if (p < NCX_SAMPLE_MAX_CAND) { s_val[p] = v.x; s_idx[p] = base; } else { s_ovf = 1; }
++            }
++            if (isfinite(v.y) && v.y >= thr) {
++                int p = atomicAdd(&s_cnt, 1);
++                if (p < NCX_SAMPLE_MAX_CAND) { s_val[p] = v.y; s_idx[p] = base + 1; } else { s_ovf = 1; }
++            }
++            if (isfinite(v.z) && v.z >= thr) {
++                int p = atomicAdd(&s_cnt, 1);
++                if (p < NCX_SAMPLE_MAX_CAND) { s_val[p] = v.z; s_idx[p] = base + 2; } else { s_ovf = 1; }
++            }
++            if (isfinite(v.w) && v.w >= thr) {
++                int p = atomicAdd(&s_cnt, 1);
++                if (p < NCX_SAMPLE_MAX_CAND) { s_val[p] = v.w; s_idx[p] = base + 3; } else { s_ovf = 1; }
++            }
++        }
++        for (int i = n4 * 4 + tid; i < n_vocab; i += NT) {
++            float v = lg[i];
++            if (isfinite(v) && v >= thr) {
++                int p = atomicAdd(&s_cnt, 1);
++                if (p < NCX_SAMPLE_MAX_CAND) { s_val[p] = v; s_idx[p] = i; } else { s_ovf = 1; }
++            }
++        }
++        // If min_p > 0 and > 512 survived, flag overflow (rare very flat row) -> clean CPU fallback.
++    }
++    __syncthreads();
++
++    if (s_ovf || s_cnt == 0) {
++        if (tid == 0) {
++            dst->n = 0;
++            dst->overflow = 1;
++            dst->sampled_id = 0;
++            dst->pad = 0;
++        }
++        return;
++    }
++
++    const int n_raw = min(s_cnt, NCX_SAMPLE_MAX_CAND);
++    // 3. Sort surviving n_raw items descending by logit (tie-break smaller index first)
++    if (tid == 0) {
++        int pn = 1;
++        while (pn < n_raw) pn <<= 1;
++        s_sort_n = pn;
++    }
++    __syncthreads();
++    const int pn = s_sort_n;
++    for (int i = n_raw + tid; i < pn; i += NT) {
++        s_val[i] = -3.402823466e+38f;
++        s_idx[i] = 0x7fffffff;
++    }
++    __syncthreads();
++    for (int k = 2; k <= pn; k <<= 1) {
++        for (int j = k >> 1; j > 0; j >>= 1) {
++            for (int i = tid; i < pn; i += NT) {
++                int ixj = i ^ j;
++                if (ixj > i) {
++                    bool asc = ((i & k) != 0);  // overall descending order
++                    float vi = s_val[i], vj = s_val[ixj];
++                    int ii = s_idx[i], ij = s_idx[ixj];
++                    bool gt = (vi > vj) || (vi == vj && ii < ij);
++                    bool swap = asc ? gt : !gt;
++                    if (swap && vi != vj) {
++                        s_val[i] = vj; s_val[ixj] = vi;
++                        s_idx[i] = ij; s_idx[ixj] = ii;
++                    } else if (swap && vi == vj && ii != ij) {
++                        s_idx[i] = ij; s_idx[ixj] = ii;
++                    }
++                }
++            }
++            __syncthreads();
++        }
++    }
++
++    // 4. Thread 0: exact double-precision softmax + top_k / min_p / top_p + optional draw
++    if (tid == 0) {
++        int n = n_raw;
++        if (top_k > 0 && top_k < n) n = top_k;
++        const double td = fmax(1e-6, (double)temp);
++        const double mxd = (double)s_val[0];
++        double probs[NCX_SAMPLE_MAX_CAND];
++        double sum = 0.0;
++        for (int i = 0; i < n; ++i) {
++            double e = isfinite(s_val[i]) ? exp(((double)s_val[i] - mxd) / td) : 0.0;
++            probs[i] = e;
++            sum += e;
++        }
++        if (!(sum > 0.0)) {
++            int out_id = id_map ? (int)id_map[s_idx[0]] : s_idx[0];
++            dst->n = 1;
++            dst->overflow = 0;
++            dst->sampled_id = out_id;
++            dst->pad = 0;
++            dst->ids[0] = out_id;
++            dst->probs[0] = 1.0f;
++            return;
++        }
++        const double inv_sum = 1.0 / sum;
++        for (int i = 0; i < n; ++i) probs[i] *= inv_sum;
++        int keep = n;
++        if (min_p > 0.f) {
++            const double mthr = (double)min_p * probs[0];
++            for (int i = 0; i < n; ++i) {
++                if (probs[i] < mthr) { keep = (i > 0) ? i : 1; break; }
++            }
++        }
++        if (top_p < 1.0f) {
++            double c = 0.0;
++            for (int i = 0; i < keep; ++i) {
++                c += probs[i];
++                if (c >= (double)top_p) { keep = i + 1; break; }
++            }
++        }
++        double tot = 0.0;
++        for (int i = 0; i < keep; ++i) tot += probs[i];
++        const double inv_tot = (tot > 0.0) ? (1.0 / tot) : 1.0;
++        dst->n = keep;
++        dst->overflow = 0;
++        dst->pad = 0;
++        for (int i = 0; i < keep; ++i) {
++            dst->ids[i] = id_map ? (int)id_map[s_idx[i]] : s_idx[i];
++            dst->probs[i] = (float)(probs[i] * inv_tot);
++        }
++        if (do_draw) {
++            double r = ncx_u01(seed, step, (uint64_t)row);
++            double c = 0.0;
++            int pick = dst->ids[keep - 1];
++            for (int i = 0; i < keep; ++i) {
++                c += probs[i] * inv_tot;
++                if (r < c) { pick = dst->ids[i]; break; }
++            }
++            dst->sampled_id = pick;
++        } else {
++            dst->sampled_id = dst->ids[0];
++        }
++    }
++}
++
++inline void ncx_launch_sample_rows(
++    const float* d_logits,
++    int n_rows,
++    int n_vocab,
++    float temp,
++    float top_p,
++    float min_p,
++    int top_k,
++    const int32_t* d_id_map,
++    bool do_draw,
++    uint64_t seed,
++    uint64_t step,
++    NcxSampleRow* d_out,
++    cudaStream_t st) {
++    if (n_rows <= 0) return;
++    k_ncx_sample_rows<<<n_rows, 512, 0, st>>>(
++        d_logits, n_vocab, temp, top_p, min_p, top_k, d_id_map, do_draw ? 1 : 0, seed, step, d_out);
++}
++
++static bool ncx_gpu_sample_rows_sync(
++    const float* d_logits, int n_rows, int n_vocab,
++    float temp, float top_p, float min_p, int top_k,
++    bool do_draw, uint64_t seed, std::vector<NcxSampleRow>& h_out, cudaStream_t st) {
++    static NcxSampleRow* d_buf = nullptr;
++    static int d_cap = 0;
++    static uint64_t step_ctr = 0;
++    if (n_rows <= 0) return true;
++    if (n_rows > d_cap) {
++        if (d_buf) cudaFree(d_buf);
++        d_cap = std::max(16, n_rows);
++        if (cudaMalloc(&d_buf, (size_t)d_cap * sizeof(NcxSampleRow)) != cudaSuccess) {
++            d_buf = nullptr; d_cap = 0; return false;
++        }
++    }
++    const uint64_t step = ++step_ctr;
++    ncx_launch_sample_rows(d_logits, n_rows, n_vocab, temp, top_p, min_p, top_k, nullptr, do_draw, seed, step, d_buf, st);
++    h_out.resize((size_t)n_rows);
++    const size_t bytes = (n_rows == 1 && do_draw) ? 16 : (size_t)n_rows * sizeof(NcxSampleRow);
++    if (cudaMemcpyAsync(h_out.data(), d_buf, bytes, cudaMemcpyDeviceToHost, st) != cudaSuccess) return false;
++    if (cudaStreamSynchronize(st) != cudaSuccess) return false;
++    for (int i = 0; i < n_rows; ++i)
++        if (h_out[(size_t)i].overflow) return false;
++    return true;
++}
++
++// CPU reference helper used by sampletest (matches ncx_filter_probs exactly).
++static void ncx_ref_filter(const float* lg, int V, float temp, float top_p, float min_p, int top_k,
++                           std::vector<int>& ids, std::vector<double>& probs) {
++    ids.clear(); probs.clear();
++    const int nc = std::min(NCX_SAMPLE_MAX_CAND, V);
++    std::vector<int> idx(V);
++    for (int i = 0; i < V; ++i) idx[i] = i;
++    std::partial_sort(idx.begin(), idx.begin() + nc, idx.end(), [&](int a, int b) {
++        const bool fa = std::isfinite(lg[a]), fb = std::isfinite(lg[b]);
++        if (fa != fb) return fa;
++        if (lg[a] != lg[b]) return lg[a] > lg[b];
++        return a < b;
++    });
++    if (!std::isfinite(lg[idx[0]])) { ids.push_back(0); probs.push_back(1.0); return; }
++    int n = nc;
++    if (top_k > 0) n = std::min(n, top_k);
++    const double td = std::max(1e-6, (double)temp);
++    const double mx = (double)lg[idx[0]];
++    std::vector<double> p(n);
++    double sum = 0.0;
++    for (int i = 0; i < n; ++i) {
++        p[i] = std::isfinite(lg[idx[i]]) ? std::exp(((double)lg[idx[i]] - mx) / td) : 0.0;
++        sum += p[i];
++    }
++    for (auto& v : p) v /= sum;
++    int keep = n;
++    if (min_p > 0.f) {
++        for (int i = 0; i < n; ++i)
++            if (p[i] < (double)min_p * p[0]) { keep = std::max(1, i); break; }
++    }
++    if (top_p < 1.0f) {
++        double c = 0.0;
++        for (int i = 0; i < keep; ++i) {
++            c += p[i];
++            if (c >= (double)top_p) { keep = i + 1; break; }
++        }
++    }
++    double tot = 0.0;
++    for (int i = 0; i < keep; ++i) tot += p[i];
++    for (int i = 0; i < keep; ++i) { ids.push_back(idx[i]); probs.push_back(p[i] / tot); }
++}
++
++static int cmd_sampletest(bool do_bench) {
++    const int V = 262144;
++    float* d_lg = nullptr;
++    NcxSampleRow* d_out = nullptr;
++    cudaMalloc(&d_lg, (size_t)6 * V * sizeof(float));
++    cudaMalloc(&d_out, (size_t)6 * sizeof(NcxSampleRow));
++    std::vector<float> h_lg(V);
++    std::mt19937_64 rng(20261220ULL);
++    std::normal_distribution<float> nd(0.0f, 1.5f);
++    for (int i = 0; i < V; ++i) h_lg[i] = nd(rng);
++    // Boost a few tokens so min_p=0.005 gives a realistic ~12-25 candidate set
++    for (int k = 0; k < 12; ++k) h_lg[(k * 17911 + 37) % V] = 7.5f + 0.40f * (float)k;
++
++    struct Case { const char* name; float temp, top_p, min_p; int top_k; bool expect_ovf; int mode; };
++    const std::vector<Case> cases = {
++        {"minp_0.005_t1",   1.0f, 1.0f,  0.005f, 0,  false, 0},
++        {"topk1_t0.6",      0.6f, 1.0f,  0.0f,   1,  false, 0},
++        {"topk5_tp0.9",     0.6f, 0.9f,  0.0f,   5,  false, 0},
++        {"topk20_tp0.95",   0.6f, 0.95f, 0.0f,   20, false, 0},
++        {"topk64_tp1.0",    0.8f, 1.0f,  0.0f,   64, false, 0},
++        {"flat_overflow",   1.0f, 1.0f,  0.0f,   0,  true,  1},
++        {"spiky_1e4",       1.0f, 1.0f,  0.005f, 0,  false, 2},
++        {"exact_ties_k20",  1.0f, 1.0f,  0.0f,   20, false, 3},
++        {"all_nan_guard",   1.0f, 1.0f,  0.005f, 0,  false, 4},
++    };
++    bool ok_all = true;
++    std::vector<float> buf(V);
++    NcxSampleRow ho{};
++    for (const auto& cs : cases) {
++        if (cs.mode == 0) buf = h_lg;
++        else if (cs.mode == 1) std::fill(buf.begin(), buf.end(), 1.0f);
++        else if (cs.mode == 2) {
++            std::fill(buf.begin(), buf.end(), -1e4f);
++            buf[100] = 1e4f; buf[200] = 1e4f - 0.5f; buf[300] = 1e4f - 1.2f;
++        } else if (cs.mode == 3) {
++            std::fill(buf.begin(), buf.end(), 0.0f);
++            for (int i = 0; i < 100; ++i) buf[i * 1000] = 5.0f;
++        } else {
++            std::fill(buf.begin(), buf.end(), NAN);
++        }
++        cudaMemcpy(d_lg, buf.data(), (size_t)V * sizeof(float), cudaMemcpyHostToDevice);
++        ncx_launch_sample_rows(d_lg, 1, V, cs.temp, cs.top_p, cs.min_p, cs.top_k, nullptr, true, 42, 7, d_out, 0);
++        cudaMemcpy(&ho, d_out, sizeof(NcxSampleRow), cudaMemcpyDeviceToHost);
++        cudaDeviceSynchronize();
++        if (cs.expect_ovf) {
++            bool ok = (ho.overflow == 1);
++            std::printf("sampletest %-16s ovf=%d (expected 1) %s\n", cs.name, ho.overflow, ok ? "PASS" : "FAIL");
++            if (!ok) ok_all = false;
++            continue;
++        }
++        std::vector<int> rids; std::vector<double> rpr;
++        ncx_ref_filter(buf.data(), V, cs.temp, cs.top_p, cs.min_p, cs.top_k, rids, rpr);
++        double max_dp = 0.0;
++        bool ok = (ho.overflow == 0);
++        if (cs.mode == 3) {
++            // Exact ties: probability mass must be uniform 1/top_k for each of the 20 chosen tied tokens
++            ok = ok && (ho.n == cs.top_k);
++            for (int i = 0; i < ho.n; ++i) {
++                max_dp = std::max(max_dp, std::abs((double)ho.probs[i] - 1.0 / cs.top_k));
++                if (ho.ids[i] % 1000 != 0 || ho.ids[i] >= 100000) ok = false;
++            }
++        } else {
++            ok = ok && (ho.n == (int)rids.size());
++            if (ok) {
++                for (int i = 0; i < ho.n; ++i) {
++                    if (ho.ids[i] != rids[i]) { ok = false; break; }
++                    max_dp = std::max(max_dp, std::abs((double)ho.probs[i] - rpr[i]));
++                }
++            }
++        }
++        ok = ok && (max_dp < 1e-5);
++        std::printf("sampletest %-16s n=%d ref=%zu max_dp=%.2e ovf=%d %s\n", cs.name, ho.n, rids.size(), max_dp, ho.overflow, ok ? "PASS" : "FAIL");
++        if (!ok) ok_all = false;
++    }
++
++    // 10,000-draw statistical distribution check for min_p=0.005, temp=1.0
++    cudaMemcpy(d_lg, h_lg.data(), (size_t)V * sizeof(float), cudaMemcpyHostToDevice);
++    std::vector<int> rids; std::vector<double> rpr;
++    ncx_ref_filter(h_lg.data(), V, 1.0f, 1.0f, 0.005f, 0, rids, rpr);
++    std::vector<int> cnt(V, 0);
++    const int DRAWS = 10000;
++    for (int i = 0; i < DRAWS; ++i) {
++        ncx_launch_sample_rows(d_lg, 1, V, 1.0f, 1.0f, 0.005f, 0, nullptr, true, 9999ULL, (uint64_t)i, d_out, 0);
++        int h3[3];
++        cudaMemcpy(h3, d_out, 12, cudaMemcpyDeviceToHost);
++        if (h3[2] >= 0 && h3[2] < V) ++cnt[h3[2]];
++    }
++    double tv = 0.0;
++    for (size_t i = 0; i < rids.size(); ++i) {
++        tv += std::abs((double)cnt[rids[i]] / DRAWS - rpr[i]);
++        cnt[rids[i]] = 0;
++    }
++    for (int c : cnt) if (c) tv += (double)c / DRAWS;
++    tv *= 0.5;
++    bool tv_ok = (tv < 0.015);
++    std::printf("sampletest %-16s draws=%d TV=%.5f %s\n", "dist_minp0.005", DRAWS, tv, tv_ok ? "PASS" : "FAIL");
++    if (!tv_ok) ok_all = false;
++
++    if (do_bench) {
++        for (int i = 0; i < 6; ++i) cudaMemcpy(d_lg + (size_t)i * V, h_lg.data(), (size_t)V * sizeof(float), cudaMemcpyHostToDevice);
++        std::vector<float> h_cpu((size_t)6 * V);
++        std::vector<int> tmp_ids; std::vector<double> tmp_pr;
++        for (int M : {1, 6}) {
++            // CPU baseline: cudaMemcpy + partial_sort
++            for (int w = 0; w < 5; ++w) {
++                cudaMemcpy(h_cpu.data(), d_lg, (size_t)M * V * 4, cudaMemcpyDeviceToHost);
++                for (int r = 0; r < M; ++r) ncx_ref_filter(h_cpu.data() + (size_t)r * V, V, 1.0f, 1.0f, 0.005f, 0, tmp_ids, tmp_pr);
++            }
++            auto tc0 = std::chrono::steady_clock::now();
++            const int NCPU = 40;
++            for (int it = 0; it < NCPU; ++it) {
++                cudaMemcpy(h_cpu.data(), d_lg, (size_t)M * V * 4, cudaMemcpyDeviceToHost);
++                for (int r = 0; r < M; ++r) ncx_ref_filter(h_cpu.data() + (size_t)r * V, V, 1.0f, 1.0f, 0.005f, 0, tmp_ids, tmp_pr);
++            }
++            double cpu_us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - tc0).count() / (NCPU * M);
++
++            // GPU path: launch + compact D2H (16B for M=1 draw, full NcxSampleRow for M>1)
++            std::vector<NcxSampleRow> hr(M);
++            for (int w = 0; w < 20; ++w) {
++                ncx_launch_sample_rows(d_lg, M, V, 1.0f, 1.0f, 0.005f, 0, nullptr, M == 1, 42, (uint64_t)w, d_out, 0);
++                cudaMemcpy(hr.data(), d_out, M == 1 ? 16 : (size_t)M * sizeof(NcxSampleRow), cudaMemcpyDeviceToHost);
++            }
++            auto tg0 = std::chrono::steady_clock::now();
++            const int NGPU = 200;
++            for (int it = 0; it < NGPU; ++it) {
++                ncx_launch_sample_rows(d_lg, M, V, 1.0f, 1.0f, 0.005f, 0, nullptr, M == 1, 42, (uint64_t)it, d_out, 0);
++                cudaMemcpy(hr.data(), d_out, M == 1 ? 16 : (size_t)M * sizeof(NcxSampleRow), cudaMemcpyDeviceToHost);
++            }
++            double gpu_us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - tg0).count() / (NGPU * M);
++            std::printf("samplebench M=%d cpu=%.1f us/row gpu=%.1f us/row speedup=%.2fx\n", M, cpu_us, gpu_us, cpu_us / gpu_us);
++        }
++    }
++
++    cudaFree(d_lg);
++    cudaFree(d_out);
++    std::printf("%s sampletest\n", ok_all ? "PASS" : "FAIL");
++    return ok_all ? 0 : 1;
++}
+diff --git a/engine/src/nemochonk/ncx/ncx_serve.inc b/engine/src/nemochonk/ncx/ncx_serve.inc
+index 4b3f41c..41adfde 100644
+--- a/engine/src/nemochonk/ncx/ncx_serve.inc
++++ b/engine/src/nemochonk/ncx/ncx_serve.inc
+@@ -364,7 +364,13 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts,
+         // ---- decode ----
+         auto pick = [&]() -> int {
+             if (temp <= 0.f) return e.argmax_row0();
+-            CK(cudaMemcpy(row.data(), e.d_logits, (size_t)VOCAB * 4, cudaMemcpyDeviceToHost));
++            if (g_gpu_sample) {
++                static std::vector<NcxSampleRow> srow1;
++                if (ncx_gpu_sample_rows_sync(e.d_logits, 1, VOCAB, temp, top_p, min_p, top_k, true, rng(), srow1, e.st))
++                    return srow1[0].sampled_id;
++            }
++            CK(cudaMemcpyAsync(row.data(), e.d_logits, (size_t)VOCAB * 4, cudaMemcpyDeviceToHost, e.st));
++            CK(cudaStreamSynchronize(e.st));
+             return ncx_sample(row, temp, top_p, min_p, top_k, rng);
+         };
+         int next = pick();
+diff --git a/engine/src/nemochonk/ncx/ncx_spec2.inc b/engine/src/nemochonk/ncx/ncx_spec2.inc
+index 4d54f37..46a2bc6 100644
+--- a/engine/src/nemochonk/ncx/ncx_spec2.inc
++++ b/engine/src/nemochonk/ncx/ncx_spec2.inc
+@@ -506,11 +506,26 @@ static void mtp_chain(Engine& e, int y_cur, int rem, std::vector<int>& chain, fl
+     nc_bf16_linear_f32(e.cb, m.out, m.head, m.d_lg, 1, 32768, H, e.st);
+     if (sampled) {
+         static std::vector<float> lg_host;
+-        lg_host.resize(32768);
+-        CK(cudaMemcpyAsync(lg_host.data(), m.d_lg, 32768 * sizeof(float), cudaMemcpyDeviceToHost, e.st));
+-        CK(cudaStreamSynchronize(e.st));
++        static std::vector<NcxSampleRow> srows;
++        auto fill_sparse_from_row = [&](const NcxSampleRow& sr, SparseDist& out) {
++            out.ids.resize((size_t)sr.n);
++            out.p.resize((size_t)sr.n);
++            for (int i = 0; i < sr.n; ++i) {
++                out.ids[(size_t)i] = m.ids32k[(size_t)sr.ids[i]];
++                out.p[(size_t)i] = (double)sr.probs[i];
++            }
++        };
+         SparseDist q0;
+-        ncx_filter_probs(lg_host.data(), 32768, scfg->temp, scfg->top_p, scfg->min_p, scfg->top_k, q0, m.ids32k.data());
++        const bool gpu_ok0 = g_gpu_sample && ncx_gpu_sample_rows_sync(
++            m.d_lg, 1, 32768, scfg->temp, scfg->top_p, scfg->min_p, scfg->top_k, false, (*scfg->rng)(), srows, e.st);
++        if (gpu_ok0) {
++            fill_sparse_from_row(srows[0], q0);
++        } else {
++            lg_host.resize(32768);
++            CK(cudaMemcpyAsync(lg_host.data(), m.d_lg, 32768 * sizeof(float), cudaMemcpyDeviceToHost, e.st));
++            CK(cudaStreamSynchronize(e.st));
++            ncx_filter_probs(lg_host.data(), 32768, scfg->temp, scfg->top_p, scfg->min_p, scfg->top_k, q0, m.ids32k.data());
++        }
+         const int d0 = ncx_draw_sparse(q0, *scfg->rng);
+         const float p1_max = q0.p.empty() ? 0.f : (float)q0.p[0];
+         p1_out = p1_max;
+@@ -528,14 +543,22 @@ static void mtp_chain(Engine& e, int y_cur, int rem, std::vector<int>& chain, fl
+         for (int s = 0; s < 4; ++s) CK(cudaMemcpyAsync(m.hid4 + (size_t)s * H, m.h_prev, (size_t)H * 2, cudaMemcpyDeviceToDevice, e.st));
+         e.mtp_forward(d0x4, m.hid4, 4, m.slot_off, false);
+         nc_bf16_linear_f32(e.cb, m.out, m.head, m.d_lg, 4, 32768, H, e.st);
+-        lg_host.resize((size_t)4 * 32768);
+-        CK(cudaMemcpyAsync(lg_host.data(), m.d_lg, (size_t)4 * 32768 * sizeof(float), cudaMemcpyDeviceToHost, e.st));
+-        CK(cudaStreamSynchronize(e.st));
++        const bool gpu_ok4 = g_gpu_sample && ncx_gpu_sample_rows_sync(
++            m.d_lg, 4, 32768, scfg->temp, scfg->top_p, scfg->min_p, scfg->top_k, false, (*scfg->rng)(), srows, e.st);
++        if (!gpu_ok4) {
++            lg_host.resize((size_t)4 * 32768);
++            CK(cudaMemcpyAsync(lg_host.data(), m.d_lg, (size_t)4 * 32768 * sizeof(float), cudaMemcpyDeviceToHost, e.st));
++            CK(cudaStreamSynchronize(e.st));
++        }
+         const int max_extra = std::min(4, rem - 1);
+         float cum_conf = std::max(p1_max, 0.5f);
+         for (int s = 0; s < max_extra; ++s) {
+             SparseDist qs;
+-            ncx_filter_probs(lg_host.data() + (size_t)s * 32768, 32768, scfg->temp, scfg->top_p, scfg->min_p, scfg->top_k, qs, m.ids32k.data());
++            if (gpu_ok4) {
++                fill_sparse_from_row(srows[(size_t)s], qs);
++            } else {
++                ncx_filter_probs(lg_host.data() + (size_t)s * 32768, 32768, scfg->temp, scfg->top_p, scfg->min_p, scfg->top_k, qs, m.ids32k.data());
++            }
+             const float ptop = qs.p.empty() ? 0.f : (float)qs.p[0];
+             cum_conf *= std::max(ptop, 0.35f);
+             if (cum_conf < m.dcut && s > 0) break;
+@@ -730,27 +753,49 @@ static int spec2_cycle(Spec2& S, int y_cur, int budget, std::vector<int>& emitte
+             e.logits(0, K + 1);
+         }
+         const double td2h0 = dbg ? now_s() : 0.0;
+-        CK(cudaMemcpyAsync(h_lg.data(), e.d_logits, need * sizeof(float), cudaMemcpyDeviceToHost, e.st));
+-        CK(cudaStreamSynchronize(e.st));
+-        const double ts0 = dbg ? now_s() : 0.0;
+-        SparseDist pj;
+-        for (int j = 0; j < K; ++j) {
+-            ncx_filter_probs(h_lg.data() + (size_t)j * VOCAB, VOCAB, scfg->temp, scfg->top_p, scfg->min_p, scfg->top_k, pj);
+-            const SparseDist* qptr = (src == 2 && j < (int)q_list.size()) ? &q_list[(size_t)j] : nullptr;
+-            int rej_tok = 0;
+-            if (ncx_leviathan_step(pj, chain[(size_t)j], qptr, *scfg->rng, rej_tok)) {
+-                ++n_acc;
+-            } else {
+-                bonus = rej_tok;
+-                break;
++        static std::vector<NcxSampleRow> srows;
++        const bool gpu_ok = g_gpu_sample && ncx_gpu_sample_rows_sync(
++            e.d_logits, K + 1, VOCAB, scfg->temp, scfg->top_p, scfg->min_p, scfg->top_k,
++            K == 0, (*scfg->rng)(), srows, e.st);
++        double ts0 = 0.0;
++        if (gpu_ok && K == 0) {
++            ts0 = dbg ? now_s() : 0.0;
++            bonus = srows[0].sampled_id;
++        } else {
++            if (!gpu_ok) {
++                CK(cudaMemcpyAsync(h_lg.data(), e.d_logits, need * sizeof(float), cudaMemcpyDeviceToHost, e.st));
++                CK(cudaStreamSynchronize(e.st));
++            }
++            ts0 = dbg ? now_s() : 0.0;
++            SparseDist pj;
++            auto load_pj = [&](int row_i) {
++                if (gpu_ok) {
++                    const NcxSampleRow& sr = srows[(size_t)row_i];
++                    pj.ids.resize((size_t)sr.n);
++                    pj.p.resize((size_t)sr.n);
++                    for (int i = 0; i < sr.n; ++i) { pj.ids[(size_t)i] = sr.ids[i]; pj.p[(size_t)i] = (double)sr.probs[i]; }
++                } else {
++                    ncx_filter_probs(h_lg.data() + (size_t)row_i * VOCAB, VOCAB, scfg->temp, scfg->top_p, scfg->min_p, scfg->top_k, pj);
++                }
++            };
++            for (int j = 0; j < K; ++j) {
++                load_pj(j);
++                const SparseDist* qptr = (src == 2 && j < (int)q_list.size()) ? &q_list[(size_t)j] : nullptr;
++                int rej_tok = 0;
++                if (ncx_leviathan_step(pj, chain[(size_t)j], qptr, *scfg->rng, rej_tok)) {
++                    ++n_acc;
++                } else {
++                    bonus = rej_tok;
++                    break;
++                }
++            }
++            if (n_acc == K) {
++                load_pj(K);
++                bonus = ncx_draw_sparse(pj, *scfg->rng);
+             }
+-        }
+-        if (n_acc == K) {
+-            ncx_filter_probs(h_lg.data() + (size_t)K * VOCAB, VOCAB, scfg->temp, scfg->top_p, scfg->min_p, scfg->top_k, pj);
+-            bonus = ncx_draw_sparse(pj, *scfg->rng);
+         }
+         if (dbg && (S.st.cycles % 16 == 0)) {
+-            std::fprintf(stderr, "[spec-dbg] src=%d K=%d acc=%d fwd=%.2fms d2h=%.2fms sample=%.2fms\n", src, K, n_acc,
++            std::fprintf(stderr, "[spec-dbg] src=%d K=%d acc=%d gpu=%d fwd=%.2fms d2h=%.2fms sample=%.2fms\n", src, K, n_acc, gpu_ok ? 1 : 0,
+                          1e3 * (td2h0 - tv0), 1e3 * (ts0 - td2h0), 1e3 * (now_s() - ts0));
+         }
+     }
