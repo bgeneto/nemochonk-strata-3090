@@ -134,6 +134,8 @@ def main():
         extra_config["user_args"] = ["--ram-gib", ram_gib]
         if dmtp := _resolve_model_file("DMTP5_FILE", "NemoChonk-Nano-95B-A7B-DMTP5.strata"):
             extra_config["nemochonk_dmtp5"] = dmtp
+            if _env_bool("NCX_SPEC", "1"):
+                os.environ.setdefault("NCX_SPEC_MTP", "1")
         if vision := _resolve_model_file("VISION_PACK", "NemoChonk-Nano-95B-A7B-Vision.strata"):
             mode = os.environ.get("VISION_MODE", "cpu").strip().lower()
             args.extend(("--vision", vision, "--vision-mode", mode))

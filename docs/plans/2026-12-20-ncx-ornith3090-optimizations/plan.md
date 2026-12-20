@@ -1,9 +1,9 @@
 # Plan: Porting High-Value `ornith3090` Optimizations & DMTP5 GEMV Acceleration to Strata `ncx`
 
-- **Status:** `draft`
+- **Status:** `in progress`
 - **Created:** 2026-12-20
-- **Owner:** unassigned
-- **Target Repo:** `bgeneto/nemochonk-strata-3090` (branch `main`, base commit `f544cc3`)
+- **Owner:** antigravity
+- **Target Repo:** `bgeneto/nemochonk-strata-3090` (branch `plan/ncx-ornith3090-optimizations`, base commit `7eb5693`)
 - **Engine Pinned Commit:** `Niko1221/Strata` `1503ce9f3b2b175c7b1feb74c1f2dd5cf58656e2` (`ENGINE_BACKEND=ncx`)
 - **Model Stack:** `NemoChonk-Nano-95B-A7B-Compact.strata` (35.53 GiB) + `DMTP5.strata` (1.07 GiB) + `Vision.strata` (1.74 GiB) + `patches-ncx/0001..0003`
 - **Source Audit:** [`bgeneto/ornith3090`](https://github.com/bgeneto/ornith3090) (`README.md`, `docs/optimizations.md`, `docs/long-context.md`)
@@ -390,7 +390,7 @@ Fill one row immediately after each wave completes. **Never overwrite or delete 
 
 | Wave | Item | Patch | Primary Metric | Champion (Prev) | Candidate (Median [Min–Max]) | Delta | VRAM Slots (262K) | Quality / Parity | Decision | Commit |
 | --- | --- | --- | --- | ---: | ---: | ---: | ---: | --- | --- | --- |
-| **0** | Baseline (`0001..0003`) | — | B1 / B2a / B2b / B3 / B4 | — | *TBD* | — | *TBD* | Q1/Q2/S1 | BASELINE | `f544cc3` |
+| **0** | Baseline (`0001..0003` + `NCX_SPEC_MTP=1`, WSL2 16K `NCX_RAM_GIB=22` no-vision) | — | B1 / B2a / B2b / B3_g / B3_s | — | B1 `20.22 [14.79–32.26]` · B2a `23.15 [20.55–30.86]` · B2b `25.87 [19.57–40.48]` · B3_g `30.44 [27.22–31.62]` · B3_s `32.38 [30.59–34.13]` tok/s | — | `6,697/14,336` (16K) / `6,612` (32K) / `5,304` (262K boot OK) | S1 `10/10 PASS` (32K+Vision); B1 `hit=0.894`, B3 `pp=228.9–239.5` | BASELINE | *Wave 0* |
 | **1** | `#1` Non-greedy spec sampling | `0004` | B2a & B2b warm `tok/s` | *Wave 0* | *TBD* | *TBD* | *TBD* | Stat TV / Q1 / S1 | *TBD* | — |
 | **2** | `#2` Sort-free GPU sampler | `0005` | `µs/row` & B2a/B2b `tok/s` | *Prev champ* | *TBD* | *TBD* | *TBD* | `sampletest` / S1 | *TBD* | — |
 | **3** | `#3` `Q8_0` DSA KV cache | `0006` | 262K slots & `tok/s` | *Prev champ* | *TBD* | *TBD* | *TBD* | Needle 240K / Q2 / S1 | *TBD* | — |
@@ -402,6 +402,9 @@ Fill one row immediately after each wave completes. **Never overwrite or delete 
 ### Decisions Log
 
 - **2026-12-20:** Plan created from `bgeneto/ornith3090` audit against `Niko1221/Strata` `1503ce9f` (`Compact.strata` + `hybrid`). Waves ordered to capture largest real-world gain first (`#1` + `#2` unlock speculative decoding for default `temp=1.0` chat/agents), followed by 262K VRAM/slot wins (`#3`, `#4`), copy/edit burst expansion (`#5`), and drafter GEMV speedup (`Bonus`).
+- **2026-12-20 (Wave 0 — Ampere `NCX_SPEC_MTP` default):** Found that `ncx_arch.hpp` leaves `spec_mtp = false` on Ampere/RTX 3090 unless `NCX_SPEC_MTP=1` is set in env. Wired `NCX_SPEC_MTP` (default `1` when `NCX_SPEC=1` and `DMTP5` is loaded) in `docker/serve.py` and `compose.yaml`.
+- **2026-12-20 (Wave 0 — WSL2 local benchmark scope & 9P finding):** Per maintainer guidance, local WSL2 testing uses `CONTEXT_TOKENS=16384`, `NCX_RAM_GIB=22`, `VISION_PACK=` (no 256K stress runs locally to avoid paging; 262K boot was already confirmed healthy at `5,304` hot slots + `128` scratch). With `NCX_RAM_GIB=22` on 31 GiB WSL2, `8.72 GiB` of cold experts still reside on the Windows `T:\` 9P mount, so `~10%` misses dominate wall time during cold multi-prompt HTTP runs (`15–34 tok/s`), masking pure GPU/CPU differences. Notice that `B1` greedy (`20.22`) even ran slightly behind `B2a` (`23.15`) because speculative verify windows trigger more distinct misses across 9P! Therefore, local WSL2 wave gates will pair: (1) direct **kernel/component microbenchmarks & unit tests**, (2) **zero-miss / warm working-set** `ncx` timings, and (3) `S1` **10/10** OpenAI smoke tests; full end-to-end zero-paging `B1..B4` confirmation should be re-run on the 128 GB native Debian server.
+- **2026-12-20 (Wave 0 — 32K+Vision reference):** Also captured `wave0-baseline-32k.json` (with `Vision cpu`, `NCX_RAM_GIB=18`, `S1` **10/10 PASS**): B1 `16.52 [12.05–21.06]`, B2a `15.00 [13.62–18.08]`, B2b `15.61 [12.09–23.07]`, B3_g `22.90 [20.96–24.42]`, B3_s `22.32 [21.52–24.67]` tok/s (`6,612/14,336` slots).
 
 ---
 
