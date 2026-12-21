@@ -17,6 +17,33 @@ def _env_bool(key: str, default: str) -> bool:
     return os.environ.get(key, default).strip().lower() in ("1", "true", "yes", "on")
 
 
+def _sampling_defaults() -> dict:
+    """Build Strata's optional config['sampling'] block from env vars (per-request fields always win)."""
+    float_keys = (
+        ("TEMPERATURE", "temperature"),
+        ("TOP_P", "top_p"),
+        ("MIN_P", "min_p"),
+        ("PRESENCE_PENALTY", "presence_penalty"),
+        ("REPETITION_PENALTY", "repetition_penalty"),
+        ("FREQUENCY_PENALTY", "frequency_penalty"),
+    )
+    int_keys = (
+        ("TOP_K", "top_k"),
+        ("PENALTY_LAST_N", "penalty_last_n"),
+        ("SEED", "seed"),
+    )
+    out = {}
+    for env_key, cfg_key in float_keys:
+        raw = os.environ.get(env_key, "").strip()
+        if raw:
+            out[cfg_key] = float(raw)
+    for env_key, cfg_key in int_keys:
+        raw = os.environ.get(env_key, "").strip()
+        if raw:
+            out[cfg_key] = int(raw)
+    return out
+
+
 def sm86_arguments():
     host_mode = os.environ.get("HOST_EXPERT_MODE", "ram").strip()
     freeze = _env_bool("FREEZE_CACHE", "0")
@@ -183,6 +210,8 @@ def main():
         "reasoning_effort": os.environ.get("REASONING_EFFORT", "low"),
         **extra_config,
     }
+    if sampling_defaults := _sampling_defaults():
+        config["sampling"] = sampling_defaults
     config_path.write_text(json.dumps(config), encoding="utf-8")
     if not os.environ.get("STRATA_API_KEY", "").strip():
         os.environ.pop("STRATA_API_KEY", None)

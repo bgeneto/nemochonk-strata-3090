@@ -93,6 +93,15 @@ services:
       MTP_DRAFT_VOCAB: ${MTP_DRAFT_VOCAB:-0}
       MTP_SAMPLE: ${MTP_SAMPLE:-1}
       REASONING_EFFORT: ${REASONING_EFFORT:-low}
+      TEMPERATURE: ${TEMPERATURE:-}
+      TOP_P: ${TOP_P:-}
+      MIN_P: ${MIN_P:-}
+      TOP_K: ${TOP_K:-}
+      PRESENCE_PENALTY: ${PRESENCE_PENALTY:-}
+      REPETITION_PENALTY: ${REPETITION_PENALTY:-}
+      FREQUENCY_PENALTY: ${FREQUENCY_PENALTY:-}
+      PENALTY_LAST_N: ${PENALTY_LAST_N:-}
+      SEED: ${SEED:-}
     deploy:
       resources:
         reservations:

@@ -130,7 +130,7 @@ curl http://127.0.0.1:8096/v1/chat/completions \
   -d '{"model":"nemochonk-nano-95b-a7b","messages":[{"role":"user","content":"Explain how an induction motor works."}],"stream":true}'
 ```
 
-The defaults bind to loopback on port 8096. Set `API_KEY` to require a bearer token. Clients can send:
+The defaults bind to loopback on port 8096. Set `API_KEY` to require a bearer token. Optional server-wide sampling defaults can be set in `.env` (`TEMPERATURE`, `TOP_P`, `MIN_P`, `TOP_K`, `PRESENCE_PENALTY`, `REPETITION_PENALTY`, `FREQUENCY_PENALTY`, `PENALTY_LAST_N`, `SEED`) and are written to Strata's `config["sampling"]` block (leave blank for model-card defaults; per-request fields always override). Clients can send:
 - OpenAI `image_url` parts with a data URI (native Pixtral vision encoder).
 - `tools` (including **parallel tool calling**) plus `tool` result messages.
 - `reasoning_effort` (`none`, `low`, `high`, `max`).
